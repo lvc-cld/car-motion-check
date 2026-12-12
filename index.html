@@ -1,0 +1,463 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0f1417">
+<title>Car Motion Check</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&family=Barlow+Condensed:wght@600;700&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+/* Layout: one column, instrument-cluster feel; status first, then gauges, then record and log. */
+:root {
+  --bg: #eef1f0; --panel: #ffffff; --line: #d3dad8; --fg: #16201f; --muted: #5d6b69;
+  --car: #1f7a66; --car-bg: #dcefe9; --human: #b8560b; --human-bg: #fbe7d3;
+  --idle: #6a7674; --idle-bg: #e3e8e7; --accent: #1f5f8b; --bar: #c9d3d1; --mark: #16201f;
+  --f-display: "Barlow Condensed", "Arial Narrow", system-ui, sans-serif;
+  --f-body: "Barlow", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --f-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0f1417; --panel: #172024; --line: #2a373c; --fg: #e4ecea; --muted: #93a4a1;
+    --car: #49c2a3; --car-bg: #12302a; --human: #ff9d4d; --human-bg: #3a2414;
+    --idle: #93a4a1; --idle-bg: #1d2a2e; --accent: #6db3e3; --bar: #2c3b40; --mark: #e4ecea;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0f1417; --panel: #172024; --line: #2a373c; --fg: #e4ecea; --muted: #93a4a1;
+  --car: #49c2a3; --car-bg: #12302a; --human: #ff9d4d; --human-bg: #3a2414;
+  --idle: #93a4a1; --idle-bg: #1d2a2e; --accent: #6db3e3; --bar: #2c3b40; --mark: #e4ecea;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html { padding-top: env(safe-area-inset-top, 0px); padding-bottom: env(safe-area-inset-bottom, 0px); background: var(--bg); }
+body {
+  margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.45 var(--f-body);
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 12px 40px;
+}
+main { max-width: 560px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+h1, h2 { font-family: var(--f-display); font-weight: 700; letter-spacing: .01em; margin: 0; text-wrap: balance; }
+h1 { font-size: 1.6rem; }
+h2 { font-size: 1.15rem; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+p { margin: 0; }
+.muted { color: var(--muted); }
+.mono, .num { font-family: var(--f-mono); font-variant-numeric: tabular-nums; }
+header { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+header .sub { font-size: .9rem; color: var(--muted); }
+
+.status {
+  border-radius: 14px; padding: 18px 18px 16px; display: flex; flex-direction: column; gap: 8px;
+  background: var(--idle-bg); color: var(--idle); border: 2px solid currentColor; transition: background .15s, color .15s;
+}
+.status[data-state="car"] { background: var(--car-bg); color: var(--car); }
+.status[data-state="human"] { background: var(--human-bg); color: var(--human); }
+.status .word { font-family: var(--f-display); font-size: 3.2rem; line-height: 1; font-weight: 700; text-transform: uppercase; letter-spacing: .02em; }
+.status .why { color: var(--fg); font-size: .95rem; min-height: 1.4em; }
+.chips { display: flex; gap: 6px; flex-wrap: wrap; min-height: 26px; }
+.chip { font: 600 .75rem/1 var(--f-mono); text-transform: uppercase; letter-spacing: .05em; padding: 6px 8px; border-radius: 6px; border: 1px solid currentColor; }
+
+.controls { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+button {
+  font: 600 1rem var(--f-body); border-radius: 10px; padding: 14px 12px; cursor: pointer;
+  border: 1px solid var(--line); background: var(--panel); color: var(--fg); min-height: 52px;
+}
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--bg); }
+button[aria-pressed="true"] { background: var(--human); border-color: var(--human); color: var(--bg); }
+button:disabled { opacity: .45; cursor: default; }
+button:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+.wide { grid-column: 1 / -1; }
+
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.meter { display: grid; grid-template-columns: 1fr auto; gap: 4px 10px; align-items: baseline; }
+.meter .label { font-weight: 600; }
+.meter .val { font-family: var(--f-mono); font-variant-numeric: tabular-nums; font-size: .9rem; }
+.meter .track { grid-column: 1 / -1; position: relative; height: 10px; border-radius: 5px; background: var(--bar); overflow: hidden; }
+.meter .fill { position: absolute; inset: 0 auto 0 0; width: 0; background: var(--car); border-radius: 5px; }
+.meter[data-over="1"] .fill { background: var(--human); }
+.meter .thr { position: absolute; top: -2px; bottom: -2px; left: 50%; width: 2px; background: var(--mark); }
+.meter .note { grid-column: 1 / -1; font-size: .8rem; color: var(--muted); }
+.meter[data-off="1"] .fill { width: 0 !important; }
+
+.grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px; }
+.kv { display: flex; flex-direction: column; min-width: 0; }
+.kv .k { font-size: .75rem; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+.kv .v { font-family: var(--f-mono); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+
+.log { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; max-height: 260px; overflow: auto; }
+.log li { display: grid; grid-template-columns: 4.5em 1fr; gap: 8px; font-size: .9rem; border-bottom: 1px solid var(--line); padding-bottom: 6px; }
+.log .t { font-family: var(--f-mono); color: var(--muted); }
+.log .h { color: var(--human); font-weight: 600; }
+.log .m { color: var(--accent); font-weight: 600; }
+.empty { color: var(--muted); font-size: .9rem; }
+
+.msg { border-left: 4px solid var(--human); background: var(--human-bg); padding: 10px 12px; border-radius: 6px; font-size: .95rem; }
+details { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
+summary { font-weight: 600; cursor: pointer; }
+details ol { margin: 10px 0 0; padding-left: 1.3em; display: flex; flex-direction: column; gap: 6px; }
+@media (prefers-reduced-motion: reduce) { .status { transition: none; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Car Motion Check</h1>
+    <span class="sub" id="sub">Not started</span>
+  </header>
+
+  <section class="status" id="status" data-state="idle" aria-live="polite">
+    <div class="word" id="word">Ready</div>
+    <div class="chips" id="chips"></div>
+    <p class="why" id="why">Press Start. The phone then reports whether its motion comes from the car only or from a person.</p>
+  </section>
+
+  <div class="msg" id="msg" hidden></div>
+
+  <div class="controls">
+    <button class="primary" id="start" type="button">Start</button>
+    <button id="mark" type="button" aria-pressed="false" disabled>Mark: I move the phone</button>
+  </div>
+
+  <section class="panel" aria-labelledby="h-signals">
+    <h2 id="h-signals">Signals</h2>
+    <div class="meter" id="m-tilt"><span class="label">Tilt, last 2 s</span><span class="val">–</span><div class="track"><div class="fill"></div><div class="thr"></div></div><span class="note">Human above 6°. The car only tilts 1–4° on its springs.</span></div>
+    <div class="meter" id="m-slow"><span class="label">Tilt, last 6 s</span><span class="val">–</span><div class="track"><div class="fill"></div><div class="thr"></div></div><span class="note">Human above 5°. Catches slow moves, such as holding the phone.</span></div>
+    <div class="meter" id="m-yaw"><span class="label">Turn not seen by GPS</span><span class="val">–</span><div class="track"><div class="fill"></div><div class="thr"></div></div><span class="note" id="yaw-note">Needs GPS and a speed above 14 km/h.</span></div>
+    <div class="meter" id="m-tap"><span class="label">Tap</span><span class="val">–</span><div class="track"><div class="fill"></div><div class="thr"></div></div><span class="note">Short push or rocking, ×3 above the vibration of the last 10 s.</span></div>
+    <div class="meter" id="m-jolt"><span class="label">Road jolt</span><span class="val">–</span><div class="track"><div class="fill"></div><div class="thr"></div></div><span class="note">Above 2.5 m/s², tilt limits rise ×2.5 for 1.5 s (bumps).</span></div>
+  </section>
+
+  <section class="panel" aria-labelledby="h-sensors">
+    <h2 id="h-sensors">Sensors</h2>
+    <div class="grid">
+      <div class="kv"><span class="k">Motion rate</span><span class="v" id="k-rate">–</span></div>
+      <div class="kv"><span class="k">Speed (GPS)</span><span class="v" id="k-speed">–</span></div>
+      <div class="kv"><span class="k">Course (GPS)</span><span class="v" id="k-course">–</span></div>
+      <div class="kv"><span class="k">Turn direction check</span><span class="v" id="k-sign">–</span></div>
+      <div class="kv"><span class="k">Gravity in phone axes</span><span class="v" id="k-up">–</span></div>
+      <div class="kv"><span class="k">Recorded</span><span class="v" id="k-rec">–</span></div>
+    </div>
+  </section>
+
+  <section class="panel" aria-labelledby="h-rec">
+    <h2 id="h-rec">Recording</h2>
+    <p class="muted">Every run is recorded on this phone only. Save it to analyse it later with <span class="mono">tools/replay.py</span>. Positions are not saved, only speed and course.</p>
+    <div class="controls">
+      <button id="save" type="button" disabled>Save CSV</button>
+      <button id="share" type="button" disabled>Share CSV</button>
+    </div>
+  </section>
+
+  <section class="panel" aria-labelledby="h-log">
+    <h2 id="h-log">Detections</h2>
+    <ul class="log" id="log"><li class="empty">Human detections and your marks appear here.</li></ul>
+  </section>
+
+  <details open>
+    <summary>Test without a car</summary>
+    <ol>
+      <li>Put the phone on a table and press Start. Wait about 8 s for the warm-up.</li>
+      <li>Do not touch it for 30 s. The status must stay <b>Car only</b>.</li>
+      <li>Pick it up, look at it, put it back. The status must change to <b>Human</b> within about 0.5 s.</li>
+      <li>Lean the phone against something so that the screen is upright. Tap the screen a few times. Expect <b>Tap</b>.</li>
+      <li>Knock on the table next to the phone. This acts like a road shock. It should mostly stay <b>Car only</b>.</li>
+      <li>Turn the phone slowly on the table, like a car turning. Without GPS speed, a slow flat turn is treated as the car.</li>
+    </ol>
+  </details>
+  <details>
+    <summary>Test in a car</summary>
+    <ol>
+      <li><b>The driver must not handle the phone.</b> A passenger runs the test, or the car is parked.</li>
+      <li>Fix the phone in a holder or lay it on the console, then press Start before driving.</li>
+      <li>Drive normally for 5 minutes, including turns, braking and a rough road. Count the false <b>Human</b> results.</li>
+      <li>The passenger presses <b>Mark</b>, handles the phone, then presses <b>Mark</b> again. Marked time is the ground truth.</li>
+      <li>Save the CSV after the drive.</li>
+    </ol>
+  </details>
+  <p class="muted" style="font-size:.85rem">The screen stays on while the test runs. If you switch apps or lock the phone, the browser stops the sensors and the test restarts its warm-up.</p>
+</main>
+
+<script src="detector.js"></script>
+<script>
+(function () {
+  'use strict';
+  var MD = window.MotionDetector;
+  var $ = function (id) { return document.getElementById(id); };
+  var REASON_TEXT = { 1: 'Tilt', 2: 'Slow tilt', 4: 'Turn not seen by GPS', 8: 'Tap' };
+
+  var running = false, det = null, warm = [], t0 = null, lastT = null, fs = null;
+  var rec = { imu: [], gps: [], mark: [], dec: [] };
+  var marked = false, lastDec = null, lastGps = null, wakeLock = null;
+  var events = [], cur = null, uiTimer = null;
+
+  function show(msg) { var m = $('msg'); m.textContent = msg || ''; m.hidden = !msg; }
+  function fmtT(t) {
+    var d = Math.round(t * 10), m = Math.floor(d / 600), s = (d % 600) / 10;
+    return m + ':' + (s < 10 ? '0' : '') + s.toFixed(1);
+  }
+
+  function setStatus(state, word, why, reason) {
+    $('status').dataset.state = state;
+    $('word').textContent = word;
+    $('why').textContent = why;
+    var chips = $('chips'); chips.textContent = '';
+    [1, 2, 4, 8].forEach(function (b) {
+      if (reason & b) { var c = document.createElement('span'); c.className = 'chip'; c.textContent = REASON_TEXT[b]; chips.appendChild(c); }
+    });
+  }
+
+  function meter(id, value, thr, fmt, off, overrideNote) {
+    var m = $(id), fill = m.querySelector('.fill');
+    m.dataset.off = off ? 1 : 0;
+    m.querySelector('.val').textContent = off ? 'off' : fmt(value) + ' / ' + fmt(thr);
+    if (!off) {
+      fill.style.width = Math.min(100, 50 * value / thr) + '%';
+      m.dataset.over = value > thr ? 1 : 0;
+    }
+  }
+
+  // ---------------- sensors
+  async function start() {
+    show('');
+    if (!window.isSecureContext) { show('Motion sensors need a secure page (https). Open this page through an https address.'); return; }
+    if (typeof DeviceMotionEvent === 'undefined') { show('This browser does not give access to motion sensors.'); return; }
+    try {
+      if (typeof DeviceMotionEvent.requestPermission === 'function') {
+        var st = await DeviceMotionEvent.requestPermission();
+        if (st !== 'granted') { show('Motion access was refused. On iPhone: Settings > Safari > Motion & Orientation Access, then reload.'); return; }
+      }
+    } catch (e) { show('Could not ask for motion access: ' + e.message); return; }
+
+    begin();
+    window.addEventListener('devicemotion', onMotion);
+    if ('geolocation' in navigator) {
+      geoId = navigator.geolocation.watchPosition(onGps, onGpsError, { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 });
+    } else { $('k-speed').textContent = 'no GPS'; }
+    requestWake();
+    $('start').textContent = 'Stop'; $('start').classList.remove('primary');
+    $('mark').disabled = false; $('save').disabled = true; $('share').disabled = true;
+    setStatus('idle', 'Warming up', 'Measuring the sensor rate. Keep the phone still for a few seconds.', 0);
+    setTimeout(function () { if (running && !rec.imu.length) show('No motion data arrives. This phone or browser may have no motion sensors, or access is blocked.'); }, 3000);
+  }
+  var geoId = null;
+
+  function stop() {
+    running = false;
+    window.removeEventListener('devicemotion', onMotion);
+    if (geoId !== null) { navigator.geolocation.clearWatch(geoId); geoId = null; }
+    if (wakeLock) { wakeLock.release().catch(function () {}); wakeLock = null; }
+    if (marked) toggleMark();
+    closeEvent(lastT);
+    $('start').textContent = 'Start'; $('start').classList.add('primary');
+    $('mark').disabled = true;
+    var has = rec.imu.length > 0;
+    $('save').disabled = !has; $('share').disabled = !has || !navigator.canShare;
+    setStatus('idle', 'Stopped', has ? 'Save the recording, or press Start for a new run.' : 'No data was recorded.', 0);
+    $('sub').textContent = 'Stopped';
+  }
+
+  function resetDetector() { det = null; warm = []; fs = null; lastDec = null; }
+
+  function begin() {
+    rec = { imu: [], gps: [], mark: [], dec: [] }; events = []; cur = null; renderLog();
+    t0 = null; lastT = null; lastGps = null; pendingGps = null;
+    running = true; resetDetector();
+  }
+
+  // Self-test: open index.html#selftest next to selftest.json (tools/export_selftest.py).
+  // It replays a simulated trip through onMotion with sensor-style events (deg/s).
+  async function selftest() {
+    var out = document.createElement('pre'); out.id = 'selftest-out'; document.querySelector('main').appendChild(out);
+    try {
+      var d = await (await fetch('selftest.json')).json();
+      begin();
+      var R = 180 / Math.PI;
+      for (var i = 0; i < d.acc.length; i++) {
+        var a = d.acc[i], w = d.gyro[i];
+        onMotion({ timeStamp: 5000 + i * 1000 / d.fs,
+          accelerationIncludingGravity: { x: a[0], y: a[1], z: a[2] },
+          rotationRate: { alpha: w[2] * R, beta: w[0] * R, gamma: w[1] * R } });
+      }
+      refresh();
+      var hum = rec.dec.filter(function (x) { return x[1]; }).length;
+      stop();
+      out.textContent = JSON.stringify({ samples: rec.imu.length, fs: fs, decisions: rec.dec.length, human: hum,
+        py_decisions: d.py_decisions, py_human: d.py_human, events: events.filter(function (e) { return e.kind === 'human'; }).length,
+        py_events: d.py_events, csv_lines: csv().split('\n').length });
+    } catch (e) { out.textContent = 'SELFTEST ERROR ' + e.message; }
+  }
+  if (location.hash === '#selftest') selftest();
+
+  function onMotion(e) {
+    if (!running) return;
+    var a = e.accelerationIncludingGravity, r = e.rotationRate;
+    if (!a || a.x === null || !r || r.alpha === null) {
+      show('This phone reports no gyroscope data. The detector needs a gyroscope.');
+      return;
+    }
+    var t = e.timeStamp / 1000;
+    if (t0 === null) t0 = t;
+    var D = Math.PI / 180;
+    var s = [t - t0, a.x, a.y, a.z, r.beta * D, r.gamma * D, r.alpha * D];   // rotation about x, y, z
+    if (lastT !== null && s[0] - lastT > 0.5) {               // sensors paused (app hidden): start over
+      closeEvent(lastT); resetDetector();
+      setStatus('idle', 'Warming up', 'The sensors paused, so the detector starts again.', 0);
+    }
+    lastT = s[0];
+    rec.imu.push(s);
+
+    if (!det) {
+      warm.push(s);
+      if (warm.length > 30 && s[0] - warm[0][0] >= 2) {
+        fs = Math.round((warm.length - 1) / (s[0] - warm[0][0]));
+        det = new MD.Detector(fs, { yawSign: 'auto' });
+        $('k-rate').textContent = fs + ' Hz';
+        if (fs < 40) show('The motion rate is only ' + fs + ' Hz. Taps may be missed; tilt and turn checks still work.');
+        warm.forEach(feed); warm = [];
+      }
+      return;
+    }
+    feed(s);
+  }
+
+  function feed(s) {
+    var d = det.push(s[1], s[2], s[3], s[4], s[5], s[6]);
+    if (pendingGps) { var g = pendingGps; pendingGps = null; det.addGps(det.i * det.dt, g.speed, g.course); }
+    if (d) onDecision(d, s[0]);
+  }
+
+  var pendingGps = null;
+  function onGps(pos) {
+    var c = pos.coords;
+    var speed = (c.speed === null || isNaN(c.speed)) ? NaN : c.speed;
+    var course = (c.heading === null || isNaN(c.heading)) ? NaN : c.heading;
+    lastGps = { speed: speed, course: course, acc: c.accuracy, at: performance.now() };
+    if (running && t0 !== null) rec.gps.push([performance.now() / 1000 - t0, speed, course, c.accuracy]);
+    if (det && isFinite(speed)) pendingGps = { speed: speed, course: course };
+  }
+  function onGpsError(err) {
+    $('k-speed').textContent = err.code === 1 ? 'refused' : 'no fix';
+  }
+
+  function onDecision(d, tRel) {
+    lastDec = d;
+    rec.dec.push([tRel, d.human ? 1 : 0, d.reason]);
+    if (d.human && !cur) cur = { start: tRel, reasons: 0 };
+    if (cur) cur.reasons |= d.reason;
+    if (!d.human && cur) closeEvent(tRel);
+  }
+
+  function closeEvent(t) {
+    if (!cur) return;
+    events.unshift({ kind: 'human', t: cur.start, dur: Math.max(0, (t || cur.start) - cur.start), reasons: cur.reasons });
+    cur = null; renderLog();
+  }
+
+  function toggleMark() {
+    marked = !marked;
+    $('mark').setAttribute('aria-pressed', String(marked));
+    $('mark').textContent = marked ? 'Mark on: press when done' : 'Mark: I move the phone';
+    var t = lastT || 0;
+    rec.mark.push([t, marked ? 1 : 0]);
+    events.unshift({ kind: 'mark', t: t, on: marked }); renderLog();
+  }
+
+  function renderLog() {
+    var ul = $('log'); ul.textContent = '';
+    if (!events.length) { var li = document.createElement('li'); li.className = 'empty'; li.textContent = 'Human detections and your marks appear here.'; ul.appendChild(li); return; }
+    events.slice(0, 60).forEach(function (ev) {
+      var li = document.createElement('li');
+      var t = document.createElement('span'); t.className = 't'; t.textContent = fmtT(ev.t);
+      var x = document.createElement('span');
+      if (ev.kind === 'human') {
+        var names = [1, 2, 4, 8].filter(function (b) { return ev.reasons & b; }).map(function (b) { return REASON_TEXT[b]; });
+        x.className = 'h'; x.textContent = 'Human, ' + ev.dur.toFixed(1) + ' s: ' + names.join(', ');
+      } else { x.className = 'm'; x.textContent = ev.on ? 'Mark on' : 'Mark off'; }
+      li.appendChild(t); li.appendChild(x); ul.appendChild(li);
+    });
+  }
+
+  // ---------------- UI refresh (5 times per second)
+  function refresh() {
+    if (!running) return;
+    var n = rec.imu.length;
+    $('k-rec').textContent = n ? fmtT(lastT) + ', ' + Math.round(n * 60 / 1024) + ' kB' : '–';
+    if (lastGps) {
+      $('k-speed').textContent = isFinite(lastGps.speed) ? (lastGps.speed * 3.6).toFixed(0) + ' km/h' : 'no speed';
+      $('k-course').textContent = isFinite(lastGps.course) ? lastGps.course.toFixed(0) + '°' : 'none';
+    }
+    if (!det || !lastDec) {
+      if (det) setStatus('idle', 'Warming up', 'Filling the 6 s window. Keep the phone still.', 0);
+      $('sub').textContent = det ? 'Warming up' : 'Measuring sensor rate';
+      return;
+    }
+    var d = lastDec, f = d.f;
+    $('sub').textContent = 'Running · ' + fmtT(lastT);
+    if (d.human) {
+      setStatus('human', 'Human', 'A person is moving or touching the phone.', d.reason || (cur ? cur.reasons : 0));
+    } else {
+      setStatus('car', 'Car only', 'The motion fits a phone that rides along with the car.', 0);
+    }
+    var R = MD.DEFAULTS, deg = function (v) { return v.toFixed(1) + '°'; };
+    meter('m-tilt', f.excShort, R.excShortDeg * f.factor, deg);
+    meter('m-slow', f.excLong, R.excLongDeg * f.factor, deg);
+    var yawOff = !isFinite(f.yawShort);
+    meter('m-yaw', f.yawShort, R.yawExcDeg, deg, yawOff);
+    $('yaw-note').textContent = yawOff
+      ? (!lastGps ? 'Needs GPS. Allow location access.' : (f.yawSign ? 'Needs a speed above 14 km/h with a GPS course.' : 'Learning the turn direction from the first turns. Needs a speed above 14 km/h.'))
+      : 'Human above 5° (after allowing for GPS noise).';
+    var relN = isFinite(f.tapNormalRel) ? f.tapNormalRel : 0, relR = isFinite(f.tapRockRel) ? f.tapRockRel : 0;
+    var tapRel = Math.max(f.tapNormal > R.tapPeak ? relN : 0, f.tapRock > R.tapGyroPeak ? relR : 0);
+    meter('m-tap', tapRel, R.tapRel, function (v) { return '×' + v.toFixed(1); });
+    meter('m-jolt', f.jolt, R.joltThr, function (v) { return v.toFixed(1); });
+    $('k-sign').textContent = f.yawSign === 1 ? 'learned (normal)' : f.yawSign === -1 ? 'learned (reversed)' : 'not learned yet';
+    var u = f.up; $('k-up').textContent = u.map(function (v) { return (v >= 0 ? '+' : '') + v.toFixed(2); }).join(' ');
+  }
+
+  // ---------------- recording export
+  function csv() {
+    var lines = ['# Car Motion Check recording', '# version=1', '# fs=' + (fs || ''), '# started=' + new Date(Date.now() - (lastT || 0) * 1000).toISOString(),
+      '# userAgent=' + navigator.userAgent.replace(/[\r\n,]/g, ' '),
+      '# columns: imu,t,ax,ay,az,wx,wy,wz | gps,t,speed_mps,course_deg,accuracy_m | mark,t,on | dec,t,human,reason',
+      'kind,t,c1,c2,c3,c4,c5,c6'];
+    var f6 = function (v) { return isFinite(v) ? +v.toFixed(6) : ''; };
+    rec.imu.forEach(function (s) { lines.push('imu,' + s.map(f6).join(',')); });
+    rec.gps.forEach(function (g) { lines.push('gps,' + g.map(f6).join(',')); });
+    rec.mark.forEach(function (m) { lines.push('mark,' + f6(m[0]) + ',' + m[1]); });
+    rec.dec.forEach(function (d) { lines.push('dec,' + f6(d[0]) + ',' + d[1] + ',' + d[2]); });
+    return lines.join('\n') + '\n';
+  }
+  function fileName() { var d = new Date(); var p = function (n) { return String(n).padStart(2, '0'); };
+    return 'carmotion-' + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-' + p(d.getHours()) + p(d.getMinutes()) + '.csv'; }
+  function save() {
+    var blob = new Blob([csv()], { type: 'text/csv' });
+    var a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = fileName();
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 5000);
+  }
+  async function share() {
+    var file = new File([csv()], fileName(), { type: 'text/csv' });
+    try {
+      if (navigator.canShare && navigator.canShare({ files: [file] })) await navigator.share({ files: [file], title: 'Car Motion Check recording' });
+      else save();
+    } catch (e) { if (e.name !== 'AbortError') show('Sharing failed: ' + e.message + '. Use Save CSV instead.'); }
+  }
+
+  async function requestWake() {
+    try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); } catch (e) { /* optional */ }
+  }
+  document.addEventListener('visibilitychange', function () { if (running && document.visibilityState === 'visible') requestWake(); });
+
+  $('start').addEventListener('click', function () { running ? stop() : start(); });
+  $('mark').addEventListener('click', toggleMark);
+  $('save').addEventListener('click', save);
+  $('share').addEventListener('click', share);
+  uiTimer = setInterval(refresh, 200);
+})();
+</script>
+</body>
+</html>
