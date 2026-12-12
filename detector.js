@@ -22,11 +22,13 @@
     gpsDelay: 0.0, yawWin: 2.0, yawExcDeg: 5.0, minSpeed: 4.0, gpsMaxGap: 1.5,
     tapWin: 0.5, tapBaseWin: 10.0, tapRel: 3.0, tapPeak: 0.8, tapGyroPeak: 0.3,
     tapJoltRel: 2.0, tapMinTilt: 0.5, hold: 1.0,
+    restDeg: 10.0, stillDeg: 1.5, stillTime: 8.0, maxQuiet: 30.0,
     yawSign: 1,          // +1, -1, or 'auto' (learn the sign of GPS course vs gyro yaw from turns)
     initUp: null         // optional [x, y, z] start value of the gravity filter
   };
 
   var REASONS = { 1: 'tilt', 2: 'slow_tilt', 4: 'yaw', 8: 'tap' };
+  var STATES = { 0: 'car only', 1: 'human: moving', 2: 'human: holding' };
 
   /* 2nd-order Butterworth, same coefficients as scipy.signal.butter(2, fc, btype, fs=fs). */
   function butter2(kind, fc, fs) {
@@ -74,6 +76,10 @@
     this.hop = Math.max(1, Math.trunc(p.hop * fs));
     this.kb = Math.trunc(p.tapBaseWin / p.hop);
     this.kh = Math.max(1, Math.round(p.hold / p.hop));
+    this.ks = Math.max(1, Math.round(p.stillTime / p.hop));
+    this.kq = Math.max(1, Math.round(Math.min(p.maxQuiet, 1e6) / p.hop));
+    // memory state: 0 car only, 1 human moving, 2 human holding
+    this.state = 0; this.quiet = 0; this.very = 0; this.rest = null;
     this.tanLim = Math.tan(p.yawAxisDeg / DEG);
     var N = this.N = this.wl + this.dly + 2;
     var names = ['gx', 'gy', 'gz', 'ux', 'uy', 'uz', 'wv', 'jolt', 'tn', 'tv', 'rock', 'psi', 'znl'];
@@ -95,7 +101,7 @@
     this.signVotes = { plus: 0, minus: 0 };
     this.gAll = [];   // for 'auto' sign: [gyro psi, raw course psi] pairs
     // decision history
-    this.hn = []; this.hv = []; this.hr = []; this.raw = [];
+    this.hn = []; this.hv = []; this.hr = [];
     this.j = -1;
   }
 
@@ -268,20 +274,38 @@
     if (excL > p.excLongDeg * factor) reason |= 2;
     if (isFinite(yawS) && yawS > p.yawExcDeg) reason |= 4;
     if (tap) reason |= 8;
-    this.raw.push(reason > 0);
-    if (this.raw.length > this.kh) this.raw.shift();
-    var human = this.raw.indexOf(true) >= 0;
+    // Memory: once a person has the phone, it stays "human" until the phone is put down:
+    // still and back within restDeg of its pose before the pickup, or lying still elsewhere
+    // for stillTime, or no human signal at all for maxQuiet.
+    var restAngle = NaN, qi = i % N;
+    if (reason > 0) {
+      if (this.state === 0) {
+        var qr = (i - ws) % N;
+        this.rest = [r.ux[qr], r.uy[qr], r.uz[qr]];
+      }
+      this.state = 1; this.quiet = 0; this.very = 0;
+    } else if (this.state) {
+      this.quiet++;
+      this.very = excL < p.stillDeg ? this.very + 1 : 0;
+      var dot = r.ux[qi] * this.rest[0] + r.uy[qi] * this.rest[1] + r.uz[qi] * this.rest[2];
+      restAngle = Math.acos(Math.max(-1, Math.min(1, dot))) * DEG;
+      if (this.quiet >= this.kh && restAngle < p.restDeg) this.state = 0;
+      else if (this.very >= this.ks) this.state = 0;
+      else if (this.quiet >= this.kq) this.state = 0;
+      else this.state = this.quiet >= this.kh ? 2 : 1;
+    }
+    var human = this.state > 0;
 
     return {
-      t: i * dt, human: human, reason: reason,
-      f: { excShort: excS, excLong: excL, jolt: joltMax, yawShort: yawS, yawLong: yawL,
+      t: i * dt, human: human, reason: reason, state: this.state,
+      f: { restAngle: restAngle, excShort: excS, excLong: excL, jolt: joltMax, yawShort: yawS, yawLong: yawL,
            tapNormal: tapN, tapVertical: tapV, tapRock: tapR,
            tapNormalRel: relN, tapVerticalRel: relV, tapRockRel: relR,
            factor: factor, up: [r.ux[i % N], r.uy[i % N], r.uz[i % N]], yawSign: this.yawSign }
     };
   };
 
-  var api = { Detector: Detector, DEFAULTS: DEFAULTS, REASONS: REASONS, butter2: butter2 };
+  var api = { Detector: Detector, DEFAULTS: DEFAULTS, REASONS: REASONS, STATES: STATES, butter2: butter2 };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.MotionDetector = api;
 })(this);

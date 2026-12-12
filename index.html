@@ -128,6 +128,7 @@ details ol { margin: 10px 0 0; padding-left: 1.3em; display: flex; flex-directio
     <div class="meter" id="m-slow"><span class="label">Tilt, last 6 s</span><span class="val">–</span><div class="track"><div class="fill"></div><div class="thr"></div></div><span class="note">Human above 5°. Catches slow moves, such as holding the phone.</span></div>
     <div class="meter" id="m-yaw"><span class="label">Turn not seen by GPS</span><span class="val">–</span><div class="track"><div class="fill"></div><div class="thr"></div></div><span class="note" id="yaw-note">Needs GPS and a speed above 14 km/h.</span></div>
     <div class="meter" id="m-tap"><span class="label">Tap</span><span class="val">–</span><div class="track"><div class="fill"></div><div class="thr"></div></div><span class="note">Short push or rocking, ×3 above the vibration of the last 10 s.</span></div>
+    <div class="meter" id="m-rest"><span class="label">Away from its place</span><span class="val">–</span><div class="track"><div class="fill"></div><div class="thr"></div></div><span class="note">Only while Human: the angle from where the phone lay before. Below 10° and still for 1 s counts as put back.</span></div>
     <div class="meter" id="m-jolt"><span class="label">Road jolt</span><span class="val">–</span><div class="track"><div class="fill"></div><div class="thr"></div></div><span class="note">Above 2.5 m/s², tilt limits rise ×2.5 for 1.5 s (bumps).</span></div>
   </section>
 
@@ -162,7 +163,10 @@ details ol { margin: 10px 0 0; padding-left: 1.3em; display: flex; flex-directio
     <ol>
       <li>Put the phone on a table and press Start. Wait about 8 s for the warm-up.</li>
       <li>Do not touch it for 30 s. The status must stay <b>Car only</b>.</li>
-      <li>Pick it up, look at it, put it back. The status must change to <b>Human</b> within about 0.5 s.</li>
+      <li>Pick it up. The status must change to <b>Human</b> within about 0.5 s.</li>
+      <li>Hold it as still as you can for 20 s. It must stay <b>Human</b>, with the chip <b>Holding</b>.</li>
+      <li>Put it back where it was. It must return to <b>Car only</b> within a few seconds.</li>
+      <li>Pick it up again and put it down somewhere else, at another angle. It returns to <b>Car only</b> after about 8–15 s of lying still.</li>
       <li>Lean the phone against something so that the screen is upright. Tap the screen a few times. Expect <b>Tap</b>.</li>
       <li>Knock on the table next to the phone. This acts like a road shock. It should mostly stay <b>Car only</b>.</li>
       <li>Turn the phone slowly on the table, like a car turning. Without GPS speed, a slow flat turn is treated as the car.</li>
@@ -187,7 +191,7 @@ details ol { margin: 10px 0 0; padding-left: 1.3em; display: flex; flex-directio
   'use strict';
   var MD = window.MotionDetector;
   var $ = function (id) { return document.getElementById(id); };
-  var REASON_TEXT = { 1: 'Tilt', 2: 'Slow tilt', 4: 'Turn not seen by GPS', 8: 'Tap' };
+  var REASON_TEXT = { 1: 'Tilt', 2: 'Slow tilt', 4: 'Turn not seen by GPS', 8: 'Tap', 16: 'Holding' };
 
   var running = false, det = null, warm = [], t0 = null, lastT = null, fs = null;
   var rec = { imu: [], gps: [], mark: [], dec: [] };
@@ -205,7 +209,7 @@ details ol { margin: 10px 0 0; padding-left: 1.3em; display: flex; flex-directio
     $('word').textContent = word;
     $('why').textContent = why;
     var chips = $('chips'); chips.textContent = '';
-    [1, 2, 4, 8].forEach(function (b) {
+    [16, 1, 2, 4, 8].forEach(function (b) {
       if (reason & b) { var c = document.createElement('span'); c.className = 'chip'; c.textContent = REASON_TEXT[b]; chips.appendChild(c); }
     });
   }
@@ -397,7 +401,9 @@ details ol { margin: 10px 0 0; padding-left: 1.3em; display: flex; flex-directio
     }
     var d = lastDec, f = d.f;
     $('sub').textContent = 'Running · ' + fmtT(lastT);
-    if (d.human) {
+    if (d.human && d.state === 2) {
+      setStatus('human', 'Human', 'A person is holding the phone. This ends when the phone is put back, or lies still somewhere for 8 s.', 16);
+    } else if (d.human) {
       setStatus('human', 'Human', 'A person is moving or touching the phone.', d.reason || (cur ? cur.reasons : 0));
     } else {
       setStatus('car', 'Car only', 'The motion fits a phone that rides along with the car.', 0);
@@ -414,6 +420,7 @@ details ol { margin: 10px 0 0; padding-left: 1.3em; display: flex; flex-directio
     var tapRel = Math.max(f.tapNormal > R.tapPeak ? relN : 0, f.tapRock > R.tapGyroPeak ? relR : 0);
     meter('m-tap', tapRel, R.tapRel, function (v) { return '×' + v.toFixed(1); });
     meter('m-jolt', f.jolt, R.joltThr, function (v) { return v.toFixed(1); });
+    meter('m-rest', f.restAngle, R.restDeg, deg, !isFinite(f.restAngle));
     $('k-sign').textContent = f.yawSign === 1 ? 'learned (normal)' : f.yawSign === -1 ? 'learned (reversed)' : 'not learned yet';
     var u = f.up; $('k-up').textContent = u.map(function (v) { return (v >= 0 ? '+' : '') + v.toFixed(2); }).join(' ');
   }
