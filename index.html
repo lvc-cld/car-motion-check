@@ -116,6 +116,7 @@ details ol { margin: 10px 0 0; padding-left: 1.3em; display: flex; flex-directio
   </section>
 
   <div class="msg" id="msg" hidden></div>
+  <div class="msg" id="gyro-warn" hidden><b>This phone's gyroscope is unreliable.</b> It reports rotations that the accelerometer does not confirm. Many phones without a real gyroscope behave like this. The test now uses only the accelerometer: it still detects pickups, but it misses most taps and gives more false alarms.</div>
 
   <div class="controls">
     <button class="primary" id="start" type="button">Start</button>
@@ -124,10 +125,10 @@ details ol { margin: 10px 0 0; padding-left: 1.3em; display: flex; flex-directio
 
   <section class="panel" aria-labelledby="h-signals">
     <h2 id="h-signals">Signals</h2>
-    <div class="meter" id="m-tilt"><span class="label">Tilt, last 2 s</span><span class="val">–</span><div class="track"><div class="fill"></div><div class="thr"></div></div><span class="note">Human above 6°. The car only tilts 1–4° on its springs.</span></div>
-    <div class="meter" id="m-slow"><span class="label">Tilt, last 6 s</span><span class="val">–</span><div class="track"><div class="fill"></div><div class="thr"></div></div><span class="note">Human above 5°. Catches slow moves, such as holding the phone.</span></div>
+    <div class="meter" id="m-tilt"><span class="label" id="l-tilt">Tilt, last 2 s</span><span class="val">–</span><div class="track"><div class="fill"></div><div class="thr"></div></div><span class="note" id="n-tilt">Human above 6°. The car only tilts 1–4° on its springs.</span></div>
+    <div class="meter" id="m-slow"><span class="label" id="l-slow">Tilt, last 6 s</span><span class="val">–</span><div class="track"><div class="fill"></div><div class="thr"></div></div><span class="note" id="n-slow">Human above 5°. Catches slow moves, such as holding the phone.</span></div>
     <div class="meter" id="m-yaw"><span class="label">Turn not seen by GPS</span><span class="val">–</span><div class="track"><div class="fill"></div><div class="thr"></div></div><span class="note" id="yaw-note">Needs GPS and a speed above 14 km/h.</span></div>
-    <div class="meter" id="m-tap"><span class="label">Tap</span><span class="val">–</span><div class="track"><div class="fill"></div><div class="thr"></div></div><span class="note">Short push or rocking, ×3 above the vibration of the last 10 s.</span></div>
+    <div class="meter" id="m-tap"><span class="label">Tap</span><span class="val">–</span><div class="track"><div class="fill"></div><div class="thr"></div></div><span class="note" id="n-tap">Short push or rocking, ×3 above the vibration of the last 10 s.</span></div>
     <div class="meter" id="m-rest"><span class="label">Away from its place</span><span class="val">–</span><div class="track"><div class="fill"></div><div class="thr"></div></div><span class="note">Only while Human: the angle from where the phone lay before. Below 10° and still for 1 s counts as put back.</span></div>
     <div class="meter" id="m-jolt"><span class="label">Road jolt</span><span class="val">–</span><div class="track"><div class="fill"></div><div class="thr"></div></div><span class="note">Above 2.5 m/s², tilt limits rise ×2.5 for 1.5 s (bumps).</span></div>
   </section>
@@ -140,6 +141,8 @@ details ol { margin: 10px 0 0; padding-left: 1.3em; display: flex; flex-directio
       <div class="kv"><span class="k">Course (GPS)</span><span class="v" id="k-course">–</span></div>
       <div class="kv"><span class="k">Turn direction check</span><span class="v" id="k-sign">–</span></div>
       <div class="kv"><span class="k">Gravity in phone axes</span><span class="v" id="k-up">–</span></div>
+      <div class="kv"><span class="k">Gyroscope</span><span class="v" id="k-gyro">–</span></div>
+      <div class="kv"><span class="k">Gyroscope vs accelerometer</span><span class="v" id="k-chk">–</span></div>
       <div class="kv"><span class="k">Recorded</span><span class="v" id="k-rec">–</span></div>
     </div>
   </section>
@@ -191,7 +194,9 @@ details ol { margin: 10px 0 0; padding-left: 1.3em; display: flex; flex-directio
   'use strict';
   var MD = window.MotionDetector;
   var $ = function (id) { return document.getElementById(id); };
-  var REASON_TEXT = { 1: 'Tilt', 2: 'Slow tilt', 4: 'Turn not seen by GPS', 8: 'Tap', 16: 'Holding' };
+  var REASON_TEXT = { 1: 'Tilt', 2: 'Slow tilt', 4: 'Turn not seen by GPS', 8: 'Tap',
+    16: 'Tilt (accelerometer)', 32: 'Slow tilt (accelerometer)', 64: 'Holding' };
+  var REASON_BITS = [64, 1, 2, 4, 8, 16, 32];
 
   var running = false, det = null, warm = [], t0 = null, lastT = null, fs = null;
   var rec = { imu: [], gps: [], mark: [], dec: [] };
@@ -209,7 +214,7 @@ details ol { margin: 10px 0 0; padding-left: 1.3em; display: flex; flex-directio
     $('word').textContent = word;
     $('why').textContent = why;
     var chips = $('chips'); chips.textContent = '';
-    [16, 1, 2, 4, 8].forEach(function (b) {
+    REASON_BITS.forEach(function (b) {
       if (reason & b) { var c = document.createElement('span'); c.className = 'chip'; c.textContent = REASON_TEXT[b]; chips.appendChild(c); }
     });
   }
@@ -277,7 +282,7 @@ details ol { margin: 10px 0 0; padding-left: 1.3em; display: flex; flex-directio
   async function selftest() {
     var out = document.createElement('pre'); out.id = 'selftest-out'; document.querySelector('main').appendChild(out);
     try {
-      var d = await (await fetch('selftest.json')).json();
+      var d = await (await fetch(location.hash === '#selftest-real' ? 'selftest_real.json' : 'selftest.json')).json();
       begin();
       var R = 180 / Math.PI;
       for (var i = 0; i < d.acc.length; i++) {
@@ -288,13 +293,19 @@ details ol { margin: 10px 0 0; padding-left: 1.3em; display: flex; flex-directio
       }
       refresh();
       var hum = rec.dec.filter(function (x) { return x[1]; }).length;
+      var gst = lastDec ? lastDec.gyroState : null;
+      if (location.hash === '#selftest-real') { out.textContent = 'paused'; return finish(); }
       stop();
       out.textContent = JSON.stringify({ samples: rec.imu.length, fs: fs, decisions: rec.dec.length, human: hum,
         py_decisions: d.py_decisions, py_human: d.py_human, events: events.filter(function (e) { return e.kind === 'human'; }).length,
-        py_events: d.py_events, csv_lines: csv().split('\n').length });
+        py_events: d.py_events, gyro_state: gst, py_gyro_state: d.py_gyro_state, csv_lines: csv().split('\n').length });
+      function finish() {
+        out.textContent = JSON.stringify({ decisions: rec.dec.length, human: hum, py_decisions: d.py_decisions,
+          py_human: d.py_human, gyro_state: gst, py_gyro_state: d.py_gyro_state, warning_shown: !$('gyro-warn').hidden });
+      }
     } catch (e) { out.textContent = 'SELFTEST ERROR ' + e.message; }
   }
-  if (location.hash === '#selftest') selftest();
+  if (location.hash === '#selftest' || location.hash === '#selftest-real') selftest();
 
   function onMotion(e) {
     if (!running) return;
@@ -378,7 +389,7 @@ details ol { margin: 10px 0 0; padding-left: 1.3em; display: flex; flex-directio
       var t = document.createElement('span'); t.className = 't'; t.textContent = fmtT(ev.t);
       var x = document.createElement('span');
       if (ev.kind === 'human') {
-        var names = [1, 2, 4, 8].filter(function (b) { return ev.reasons & b; }).map(function (b) { return REASON_TEXT[b]; });
+        var names = REASON_BITS.filter(function (b) { return ev.reasons & b; }).map(function (b) { return REASON_TEXT[b]; });
         x.className = 'h'; x.textContent = 'Human, ' + ev.dur.toFixed(1) + ' s: ' + names.join(', ');
       } else { x.className = 'm'; x.textContent = ev.on ? 'Mark on' : 'Mark off'; }
       li.appendChild(t); li.appendChild(x); ul.appendChild(li);
@@ -402,23 +413,41 @@ details ol { margin: 10px 0 0; padding-left: 1.3em; display: flex; flex-directio
     var d = lastDec, f = d.f;
     $('sub').textContent = 'Running · ' + fmtT(lastT);
     if (d.human && d.state === 2) {
-      setStatus('human', 'Human', 'A person is holding the phone. This ends when the phone is put back, or lies still somewhere for 8 s.', 16);
+      setStatus('human', 'Human', 'A person is holding the phone. This ends when the phone is put back, or lies still somewhere for 8 s.', 64);
     } else if (d.human) {
       setStatus('human', 'Human', 'A person is moving or touching the phone.', d.reason || (cur ? cur.reasons : 0));
     } else {
       setStatus('car', 'Car only', 'The motion fits a phone that rides along with the car.', 0);
     }
     var R = MD.DEFAULTS, deg = function (v) { return v.toFixed(1) + '°'; };
-    meter('m-tilt', f.excShort, R.excShortDeg * f.factor, deg);
-    meter('m-slow', f.excLong, R.excLongDeg * f.factor, deg);
-    var yawOff = !isFinite(f.yawShort);
+    var gyroOk = d.gyroState === 1;
+    $('gyro-warn').hidden = d.gyroState !== 2;
+    $('k-gyro').textContent = ['checking (accelerometer only until verified)', 'trusted', 'unreliable: accelerometer only'][d.gyroState];
+    if (isFinite(f.checkErr)) $('k-chk').textContent = 'differ by ' + f.checkErr.toFixed(1) + '°';
+    if (gyroOk) {
+      $('l-tilt').textContent = 'Tilt, last 2 s'; $('l-slow').textContent = 'Tilt, last 6 s';
+      $('n-tilt').textContent = 'Human above 6°. The car only tilts 1–4° on its springs.';
+      $('n-slow').textContent = 'Human above 5°. Catches slow moves, such as holding the phone.';
+      meter('m-tilt', f.excShort, R.excShortDeg * f.factor, deg);
+      meter('m-slow', f.excLong, R.excLongDeg * f.factor, deg);
+    } else {
+      $('l-tilt').textContent = 'Tilt, last 2 s (accelerometer)'; $('l-slow').textContent = 'Tilt, last 6 s (accelerometer)';
+      $('n-tilt').textContent = 'Human above 24°: change of the gravity direction, minus what braking and turning can fake.';
+      $('n-slow').textContent = 'The same over 6 s.';
+      meter('m-tilt', f.accShort, R.accTiltDeg * f.factorA, deg);
+      meter('m-slow', f.accLong, R.accSlowDeg * f.factorA, deg);
+    }
+    var yawOff = !isFinite(f.yawShort) || !gyroOk;
     meter('m-yaw', f.yawShort, R.yawExcDeg, deg, yawOff);
     $('yaw-note').textContent = yawOff
       ? (!lastGps ? 'Needs GPS. Allow location access.' : (f.yawSign ? 'Needs a speed above 14 km/h with a GPS course.' : 'Learning the turn direction from the first turns. Needs a speed above 14 km/h.'))
       : 'Human above 5° (after allowing for GPS noise).';
+    if (!gyroOk) $('yaw-note').textContent = 'Off until the gyroscope is trusted.';
     var relN = isFinite(f.tapNormalRel) ? f.tapNormalRel : 0, relR = isFinite(f.tapRockRel) ? f.tapRockRel : 0;
     var tapRel = Math.max(f.tapNormal > R.tapPeak ? relN : 0, f.tapRock > R.tapGyroPeak ? relR : 0);
-    meter('m-tap', tapRel, R.tapRel, function (v) { return '×' + v.toFixed(1); });
+    meter('m-tap', tapRel, R.tapRel, function (v) { return '×' + v.toFixed(1); }, !gyroOk);
+    $('n-tap').textContent = gyroOk ? 'Short push or rocking, ×3 above the vibration of the last 10 s.'
+      : 'Off until the gyroscope is trusted.';
     meter('m-jolt', f.jolt, R.joltThr, function (v) { return v.toFixed(1); });
     meter('m-rest', f.restAngle, R.restDeg, deg, !isFinite(f.restAngle));
     $('k-sign').textContent = f.yawSign === 1 ? 'learned (normal)' : f.yawSign === -1 ? 'learned (reversed)' : 'not learned yet';

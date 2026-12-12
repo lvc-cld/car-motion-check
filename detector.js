@@ -22,12 +22,18 @@
     gpsDelay: 0.0, yawWin: 2.0, yawExcDeg: 5.0, minSpeed: 4.0, gpsMaxGap: 1.5,
     tapWin: 0.5, tapBaseWin: 10.0, tapRel: 3.0, tapPeak: 0.8, tapGyroPeak: 0.3,
     tapJoltRel: 2.0, tapMinTilt: 0.5, hold: 1.0,
-    restDeg: 10.0, stillDeg: 1.5, stillTime: 8.0, maxQuiet: 30.0,
+    restDeg: 10.0, stillDeg: 1.5, stillTime: 8.0, maxQuiet: 30.0, flatDeg: 15.0,
+    // gyroscope check against the accelerometer, and accelerometer-only mode
+    accLpHz: 1.0, gbaseTau: 30.0, accMargin: 0.3, checkSpan: 2.0, checkCarDeg: 4.0, checkWin: 20.0,
+    checkMin: 10.0, checkYawDeg: 5.0, checkTrust: 15.0, checkMotionDeg: 1.0,
+    gyroBadDeg: 5.0, gyroGoodDeg: 3.0, gyroLatch: true,
+    accTiltDeg: 24.0, accSlowDeg: 24.0, accJoltThr: 2.5, accStillDeg: 4.0,
     yawSign: 1,          // +1, -1, or 'auto' (learn the sign of GPS course vs gyro yaw from turns)
     initUp: null         // optional [x, y, z] start value of the gravity filter
   };
 
-  var REASONS = { 1: 'tilt', 2: 'slow_tilt', 4: 'yaw', 8: 'tap' };
+  var REASONS = { 1: 'tilt', 2: 'slow_tilt', 4: 'yaw', 8: 'tap', 16: 'tilt_acc', 32: 'slow_tilt_acc' };
+  var GYRO_STATES = { 0: 'not yet verified', 1: 'trusted', 2: 'unreliable' };
   var STATES = { 0: 'car only', 1: 'human: moving', 2: 'human: holding' };
 
   /* 2nd-order Butterworth, same coefficients as scipy.signal.butter(2, fc, btype, fs=fs). */
@@ -53,6 +59,16 @@
     }
     return x;
   };
+  /* Start a DC-gain-1 filter as if input x0 had always been there (no start-up transient). */
+  Filter.prototype.settle = function (x0) {
+    for (var k = 0; k < this.s.length; k++) {
+      var c = this.s[k];
+      this.z[k] = [(1 - c.b[0]) * x0, (c.b[2] - c.a2) * x0];
+    }
+  };
+  function angleDeg(a0, a1, a2, b0, b1, b2) {
+    return Math.acos(Math.max(-1, Math.min(1, a0 * b0 + a1 * b1 + a2 * b2))) * DEG;
+  }
   function band(lo, hi, fs) { return new Filter([butter2('high', lo, fs), butter2('low', hi, fs)]); }
 
   function median(arr) {
@@ -73,6 +89,13 @@
     this.wj = Math.trunc(p.joltWin * fs);
     this.wt = Math.trunc(p.tapWin * fs);
     this.dly = Math.trunc(p.gpsDelay * fs);
+    this.wc = Math.min(Math.trunc(p.checkSpan * fs), this.wl);
+    this.kc = Math.round(p.checkWin / p.hop);
+    this.kmin = Math.round(p.checkMin / p.hop);
+    this.ktrust = Math.round(p.checkTrust / p.hop);
+    // gyroscope state: 0 not yet verified, 1 trusted, 2 unreliable
+    this.gstate = 0; this.recent = []; this.nvalid = 0; this.prevOk = null;
+    this.restA = null;
     this.hop = Math.max(1, Math.trunc(p.hop * fs));
     this.kb = Math.trunc(p.tapBaseWin / p.hop);
     this.kh = Math.max(1, Math.round(p.hold / p.hop));
@@ -82,7 +105,8 @@
     this.state = 0; this.quiet = 0; this.very = 0; this.rest = null;
     this.tanLim = Math.tan(p.yawAxisDeg / DEG);
     var N = this.N = this.wl + this.dly + 2;
-    var names = ['gx', 'gy', 'gz', 'ux', 'uy', 'uz', 'wv', 'jolt', 'tn', 'tv', 'rock', 'psi', 'znl'];
+    var names = ['gx', 'gy', 'gz', 'ux', 'uy', 'uz', 'wv', 'jolt', 'tn', 'tv', 'rock', 'psi', 'znl',
+                 'ax_', 'ay_', 'az_', 'thc', 'thg', 'ja', 'clx', 'cly', 'clz'];
     this.r = {};
     for (var n = 0; n < names.length; n++) this.r[names[n]] = new Float64Array(N);
 
@@ -90,6 +114,12 @@
     var hiTap = Math.min(25.0, 0.45 * fs), hiRock = Math.min(15.0, 0.45 * fs);
     this.fa = [band(3.0, hiTap, fs), band(3.0, hiTap, fs), band(3.0, hiTap, fs)];
     this.fr = [band(3.0, hiRock, fs), band(3.0, hiRock, fs), band(3.0, hiRock, fs)];
+    var lp = function () { return new Filter([butter2('low', p.accLpHz, fs)]); };
+    this.fl = [lp(), lp(), lp()];          // accelerometer gravity direction
+    this.fc = [lp(), lp(), lp()];          // integrated gyroscope, filtered the same way
+    this.hpa = new Filter([butter2('high', 0.5, fs)]);
+    this.gsum = [0, 0, 0];
+    this.gbase = null; this.gbz = 0;
 
     this.i = -1;
     this.g = p.initUp ? p.initUp.slice() : null;
@@ -129,6 +159,25 @@
     var znl = Math.sqrt(nx * nx + ny * ny + nz * nz), d = Math.max(znl, 1e-9);
     var tn = Math.abs((hx * nx + hy * ny + hz * nz) / d);
     var rx = this.fr[0].step(wx), ry = this.fr[1].step(wy), rz = this.fr[2].step(wz);
+
+    // accelerometer gravity direction and the tilt that car acceleration can fake
+    if (i === 0) { this.fl[0].settle(ax); this.fl[1].settle(ay); this.fl[2].settle(az); }
+    var lx = this.fl[0].step(ax), ly = this.fl[1].step(ay), lz = this.fl[2].step(az);
+    var amag = Math.max(Math.sqrt(lx * lx + ly * ly + lz * lz), 1e-6);
+    var alpha = dt / p.gbaseTau;
+    if (this.gbase === null) this.gbz = (1.0 - alpha) * amag;
+    var gb = alpha * amag + this.gbz;      // exponential average, like scipy.signal.lfilter
+    this.gbz = (1.0 - alpha) * gb;
+    this.gbase = gb;
+    var excess = Math.max(amag - gb - p.accMargin, 0.0);
+    r.thc[q] = Math.acos(Math.max(-1, Math.min(1, gb / (gb + excess)))) * DEG;
+    r.thg[q] = Math.acos(Math.max(-1, Math.min(1, gb / amag))) * DEG;
+    r.ax_[q] = lx / amag; r.ay_[q] = ly / amag; r.az_[q] = lz / amag;
+    r.ja[q] = Math.abs(this.hpa.step(Math.sqrt(ax * ax + ay * ay + az * az)));
+    this.gsum[0] += wx; this.gsum[1] += wy; this.gsum[2] += wz;
+    r.clx[q] = this.fc[0].step(this.gsum[0] * dt);
+    r.cly[q] = this.fc[1].step(this.gsum[1] * dt);
+    r.clz[q] = this.fc[2].step(this.gsum[2] * dt);
 
     r.gx[q] = wx; r.gy[q] = wy; r.gz[q] = wz;
     r.ux[q] = ux; r.uy[q] = uy; r.uz[q] = uz; r.wv[q] = wv;
@@ -268,27 +317,82 @@
     var tap = isFinite(relN) && calmV &&
       ((tapN > p.tapPeak && relN > p.tapRel) || (tapR > p.tapGyroPeak && relR > p.tapRel));
 
+    // accelerometer tilt: change of gravity direction minus what car acceleration explains
+    var qn = i % N, q2 = (i - ws) % N, q6 = (i - wl) % N, qc = (i - this.wc) % N;
+    var accS = Math.max(angleDeg(r.ax_[qn], r.ay_[qn], r.az_[qn], r.ax_[q2], r.ay_[q2], r.az_[q2]) - r.thc[qn] - r.thc[q2], 0.0);
+    var accL = Math.max(angleDeg(r.ax_[qn], r.ay_[qn], r.az_[qn], r.ax_[q6], r.ay_[q6], r.az_[q6]) - r.thc[qn] - r.thc[q6], 0.0);
+    var joltA = 0;
+    for (k = i - this.wj; k <= i; k++) joltA = Math.max(joltA, r.ja[k % N]);
+    // cross-check: rotate the gravity direction of checkSpan ago by what the gyroscope measured
+    var chkErr = NaN;
+    if (r.thg[qn] < p.checkCarDeg && r.thg[qc] < p.checkCarDeg) {
+      var ox = -(r.clx[qn] - r.clx[qc]), oy = -(r.cly[qn] - r.cly[qc]), oz = -(r.clz[qn] - r.clz[qc]);
+      var vx = r.ax_[qc], vy = r.ay_[qc], vz = r.az_[qc];
+      var phi = Math.sqrt(ox * ox + oy * oy + oz * oz), px = vx, py = vy, pz = vz;
+      if (phi >= 1e-12) {                  // Rodrigues rotation
+        var kx = ox / phi, ky = oy / phi, kz = oz / phi, c = Math.cos(phi), sn = Math.sin(phi);
+        var kv = kx * vx + ky * vy + kz * vz;
+        px = vx * c + (ky * vz - kz * vy) * sn + kx * kv * (1 - c);
+        py = vy * c + (kz * vx - kx * vz) * sn + ky * kv * (1 - c);
+        pz = vz * c + (kx * vy - ky * vx) * sn + kz * kv * (1 - c);
+      }
+      var seen = Math.max(angleDeg(px, py, pz, vx, vy, vz),
+                          angleDeg(r.ax_[qn], r.ay_[qn], r.az_[qn], vx, vy, vz));
+      var turning = Math.abs(-(ox * r.ax_[qn] + oy * r.ay_[qn] + oz * r.az_[qn]) * DEG) > p.checkYawDeg;
+      var calm = accS < p.accTiltDeg && joltA < p.accJoltThr && !turning;
+      if (seen >= p.checkMotionDeg && calm) chkErr = angleDeg(px, py, pz, r.ax_[qn], r.ay_[qn], r.az_[qn]);
+    }
+    if (isFinite(chkErr)) {
+      this.nvalid++;
+      this.recent.push(chkErr);
+      if (this.recent.length > this.kc) this.recent.shift();
+      if (this.recent.length >= this.kmin) {
+        var med = median(this.recent);
+        if (this.gstate !== 2 && med > p.gyroBadDeg) this.gstate = 2;
+        else if (this.gstate === 2 && !p.gyroLatch && med < p.gyroGoodDeg) this.gstate = 1;
+        else if (this.gstate === 0 && this.nvalid >= this.ktrust && med < p.gyroGoodDeg) this.gstate = 1;
+      }
+    }
+    var gyroOk = this.gstate === 1;
+
     var factor = joltMax > p.joltThr ? p.joltFactor : 1.0;
+    var factorA = joltA > p.accJoltThr ? p.joltFactor : 1.0;
     var reason = 0;
-    if (excS > p.excShortDeg * factor) reason |= 1;
-    if (excL > p.excLongDeg * factor) reason |= 2;
-    if (isFinite(yawS) && yawS > p.yawExcDeg) reason |= 4;
-    if (tap) reason |= 8;
+    if (gyroOk) {
+      if (excS > p.excShortDeg * factor) reason |= 1;
+      if (excL > p.excLongDeg * factor) reason |= 2;
+      if (isFinite(yawS) && yawS > p.yawExcDeg) reason |= 4;
+      if (tap) reason |= 8;
+    } else {
+      if (accS > p.accTiltDeg * factorA) reason |= 16;
+      if (accL > p.accSlowDeg * factorA) reason |= 32;
+    }
     // Memory: once a person has the phone, it stays "human" until the phone is put down:
     // still and back within restDeg of its pose before the pickup, or lying still elsewhere
     // for stillTime, or no human signal at all for maxQuiet.
     var restAngle = NaN, qi = i % N;
+    if (this.prevOk !== null && gyroOk !== this.prevOk) {
+      this.state = 0; this.quiet = 0; this.very = 0;   // measuring mode changed: start the memory again
+    }
+    this.prevOk = gyroOk;
     if (reason > 0) {
       if (this.state === 0) {
         var qr = (i - ws) % N;
         this.rest = [r.ux[qr], r.uy[qr], r.uz[qr]];
+        this.restA = [r.ax_[qr], r.ay_[qr], r.az_[qr]];
       }
       this.state = 1; this.quiet = 0; this.very = 0;
     } else if (this.state) {
       this.quiet++;
-      this.very = excL < p.stillDeg ? this.very + 1 : 0;
-      var dot = r.ux[qi] * this.rest[0] + r.uy[qi] * this.rest[1] + r.uz[qi] * this.rest[2];
-      restAngle = Math.acos(Math.max(-1, Math.min(1, dot))) * DEG;
+      var cosFlat = Math.cos(p.flatDeg / DEG);
+      if (gyroOk) {
+        this.very = (excL < p.stillDeg && Math.abs(r.uz[qi]) > cosFlat) ? this.very + 1 : 0;
+        var dot = r.ux[qi] * this.rest[0] + r.uy[qi] * this.rest[1] + r.uz[qi] * this.rest[2];
+        restAngle = Math.acos(Math.max(-1, Math.min(1, dot))) * DEG;
+      } else {
+        this.very = (accL < p.accStillDeg && Math.abs(r.az_[qi]) > cosFlat) ? this.very + 1 : 0;
+        restAngle = Math.max(angleDeg(r.ax_[qi], r.ay_[qi], r.az_[qi], this.restA[0], this.restA[1], this.restA[2]) - r.thc[qi], 0.0);
+      }
       if (this.quiet >= this.kh && restAngle < p.restDeg) this.state = 0;
       else if (this.very >= this.ks) this.state = 0;
       else if (this.quiet >= this.kq) this.state = 0;
@@ -297,15 +401,17 @@
     var human = this.state > 0;
 
     return {
-      t: i * dt, human: human, reason: reason, state: this.state,
-      f: { restAngle: restAngle, excShort: excS, excLong: excL, jolt: joltMax, yawShort: yawS, yawLong: yawL,
+      t: i * dt, human: human, reason: reason, state: this.state, gyroState: this.gstate,
+      f: { checkErr: chkErr, accShort: accS, accLong: accL, joltAcc: joltA, factorA: factorA, thetaCar: r.thc[qn],
+           restAngle: restAngle, excShort: excS, excLong: excL, jolt: joltMax, yawShort: yawS, yawLong: yawL,
            tapNormal: tapN, tapVertical: tapV, tapRock: tapR,
            tapNormalRel: relN, tapVerticalRel: relV, tapRockRel: relR,
            factor: factor, up: [r.ux[i % N], r.uy[i % N], r.uz[i % N]], yawSign: this.yawSign }
     };
   };
 
-  var api = { Detector: Detector, DEFAULTS: DEFAULTS, REASONS: REASONS, STATES: STATES, butter2: butter2 };
+  var api = { Detector: Detector, DEFAULTS: DEFAULTS, REASONS: REASONS, STATES: STATES, GYRO_STATES: GYRO_STATES,
+              butter2: butter2 };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.MotionDetector = api;
 })(this);
