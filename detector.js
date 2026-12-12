@@ -23,10 +23,12 @@
     tapWin: 0.5, tapBaseWin: 10.0, tapRel: 3.0, tapPeak: 0.8, tapGyroPeak: 0.3,
     tapJoltRel: 2.0, tapMinTilt: 0.5, hold: 1.0,
     restDeg: 10.0, stillDeg: 1.5, stillTime: 8.0, maxQuiet: 30.0, flatDeg: 15.0,
+    // events: pick-up, put-down, tap, moved
+    pickDeg: 25.0, tapConfirm: 0.3, tapStillDeg: 3.0, calmWin: 0.5, calmDeg: 2.0,
     // gyroscope check against the accelerometer, and accelerometer-only mode
     accLpHz: 1.0, gbaseTau: 30.0, accMargin: 0.3, checkSpan: 2.0, checkCarDeg: 4.0, checkWin: 20.0,
     checkMin: 10.0, checkYawDeg: 5.0, checkTrust: 15.0, checkMotionDeg: 1.0,
-    gyroBadDeg: 5.0, gyroGoodDeg: 3.0, gyroLatch: true,
+    gyroBadDeg: 5.0, gyroGoodDeg: 3.0, gyroLatch: true, gyroStartTrusted: true,
     accTiltDeg: 24.0, accSlowDeg: 24.0, accJoltThr: 2.5, accStillDeg: 4.0,
     yawSign: 1,          // +1, -1, or 'auto' (learn the sign of GPS course vs gyro yaw from turns)
     initUp: null         // optional [x, y, z] start value of the gravity filter
@@ -35,6 +37,7 @@
   var REASONS = { 1: 'tilt', 2: 'slow_tilt', 4: 'yaw', 8: 'tap', 16: 'tilt_acc', 32: 'slow_tilt_acc' };
   var GYRO_STATES = { 0: 'not yet verified', 1: 'trusted', 2: 'unreliable' };
   var STATES = { 0: 'car only', 1: 'human: moving', 2: 'human: holding' };
+  var EVENTS = { 1: 'pick-up', 2: 'put-down', 3: 'tap', 4: 'moved' };
 
   /* 2nd-order Butterworth, same coefficients as scipy.signal.butter(2, fc, btype, fs=fs). */
   function butter2(kind, fc, fs) {
@@ -94,7 +97,7 @@
     this.kmin = Math.round(p.checkMin / p.hop);
     this.ktrust = Math.round(p.checkTrust / p.hop);
     // gyroscope state: 0 not yet verified, 1 trusted, 2 unreliable
-    this.gstate = 0; this.recent = []; this.nvalid = 0; this.prevOk = null;
+    this.gstate = p.gyroStartTrusted ? 1 : 0; this.recent = []; this.nvalid = 0; this.prevOk = null;
     this.restA = null;
     this.hop = Math.max(1, Math.trunc(p.hop * fs));
     this.kb = Math.trunc(p.tapBaseWin / p.hop);
@@ -103,6 +106,10 @@
     this.kq = Math.max(1, Math.round(Math.min(p.maxQuiet, 1e6) / p.hop));
     // memory state: 0 car only, 1 human moving, 2 human holding
     this.state = 0; this.quiet = 0; this.very = 0; this.rest = null;
+    this.kt = Math.max(1, Math.round(p.tapConfirm / p.hop));
+    this.wc5 = Math.max(1, Math.round(p.calmWin * fs));
+    this.picked = false; this.moved = false; this.tapAt = -1; this.tapUp = null; this.calm = 0; this.settle = 0;
+    this.prevReason = 0;
     this.tanLim = Math.tan(p.yawAxisDeg / DEG);
     var N = this.N = this.wl + this.dly + 2;
     var names = ['gx', 'gy', 'gz', 'ux', 'uy', 'uz', 'wv', 'jolt', 'tn', 'tv', 'rock', 'psi', 'znl',
@@ -368,40 +375,78 @@
       if (accL > p.accSlowDeg * factorA) reason |= 32;
     }
     // Memory: once a person has the phone, it stays "human" until the phone is put down:
-    // still and back within restDeg of its pose before the pickup, or lying still elsewhere
-    // for stillTime, or no human signal at all for maxQuiet.
-    var restAngle = NaN, qi = i % N;
+    // calm and back within restDeg of its pose before the pickup, or lying still elsewhere
+    // for stillTime, or no human signal at all for maxQuiet. Mirrors the loop in detector.py.
+    var restAngle = NaN, qi = i % N, qp = (i - this.wc5) % N;
     if (this.prevOk !== null && gyroOk !== this.prevOk) {
       this.state = 0; this.quiet = 0; this.very = 0;   // measuring mode changed: start the memory again
+      this.picked = false; this.moved = false; this.tapAt = -1; this.settle = 0; this.rest = null;
     }
     this.prevOk = gyroOk;
-    if (reason > 0) {
+    var was = this.state, tiltBits = gyroOk ? 3 : 48;
+    var calmAng = gyroOk ? angleDeg(r.ux[qi], r.uy[qi], r.uz[qi], r.ux[qp], r.uy[qp], r.uz[qp])
+                         : angleDeg(r.ax_[qi], r.ay_[qi], r.az_[qi], r.ax_[qp], r.ay_[qp], r.az_[qp]);
+    this.calm = calmAng < p.calmDeg ? this.calm + 1 : 0;
+    var self = this;
+    function restAng() {
+      if (self.rest === null) return NaN;
+      if (gyroOk) return angleDeg(r.ux[qi], r.uy[qi], r.uz[qi], self.rest[0], self.rest[1], self.rest[2]);
+      return Math.max(angleDeg(r.ax_[qi], r.ay_[qi], r.az_[qi], self.restA[0], self.restA[1], self.restA[2]) - r.thc[qi], 0.0);
+    }
+    var ang = restAng();
+    var back = ang < p.restDeg && this.calm >= this.kh && !(reason & ~tiltBits);
+    var active = reason > 0;
+    if (this.settle) {
+      // just put down: the tilt windows still hold the put-down motion; ignore them while calm in place
+      this.settle--;
+      if (!(reason & tiltBits)) this.settle = 0;
+      else if (ang < p.restDeg && this.calm && !(reason & ~tiltBits)) active = false;
+    }
+    if (this.state && this.picked && back) {
+      this.state = 0; this.settle = this.ks;           // put back in its place
+    } else if (active) {
       if (this.state === 0) {
         var qr = (i - ws) % N;
         this.rest = [r.ux[qr], r.uy[qr], r.uz[qr]];
         this.restA = [r.ax_[qr], r.ay_[qr], r.az_[qr]];
+        this.picked = false; this.moved = false;
+        ang = restAng();
       }
       this.state = 1; this.quiet = 0; this.very = 0;
     } else if (this.state) {
       this.quiet++;
       var cosFlat = Math.cos(p.flatDeg / DEG);
-      if (gyroOk) {
-        this.very = (excL < p.stillDeg && Math.abs(r.uz[qi]) > cosFlat) ? this.very + 1 : 0;
-        var dot = r.ux[qi] * this.rest[0] + r.uy[qi] * this.rest[1] + r.uz[qi] * this.rest[2];
-        restAngle = Math.acos(Math.max(-1, Math.min(1, dot))) * DEG;
-      } else {
-        this.very = (accL < p.accStillDeg && Math.abs(r.az_[qi]) > cosFlat) ? this.very + 1 : 0;
-        restAngle = Math.max(angleDeg(r.ax_[qi], r.ay_[qi], r.az_[qi], this.restA[0], this.restA[1], this.restA[2]) - r.thc[qi], 0.0);
-      }
-      if (this.quiet >= this.kh && restAngle < p.restDeg) this.state = 0;
+      if (gyroOk) this.very = (excL < p.stillDeg && Math.abs(r.uz[qi]) > cosFlat) ? this.very + 1 : 0;
+      else this.very = (accL < p.accStillDeg && Math.abs(r.az_[qi]) > cosFlat) ? this.very + 1 : 0;
+      if (this.quiet >= this.kh && ang < p.restDeg) this.state = 0;
       else if (this.very >= this.ks) this.state = 0;
       else if (this.quiet >= this.kq) this.state = 0;
       else this.state = this.quiet >= this.kh ? 2 : 1;
     }
+    if (this.state) restAngle = ang;
+    // events: 1 pick-up, 2 put-down, 3 tap, 4 moved (turned in its place, no pick-up)
+    var ev = 0;
+    if (reason & 7) this.tapAt = -1;                   // a tilt or turn follows: not a plain tap
+    else if ((reason & 8) && !(this.prevReason & 8)) {
+      this.tapAt = j + this.kt; this.tapUp = [r.ux[qi], r.uy[qi], r.uz[qi]];
+    }
+    this.prevReason = reason;
+    if (this.state && !this.picked && ang >= p.pickDeg) {
+      this.picked = true; ev = 1;
+    } else if (was && this.state === 0) {
+      if (this.picked) ev = 2;
+      this.picked = false; this.moved = false; this.tapAt = -1;
+    } else if (this.state && !this.picked && !this.moved && this.calm >= this.kh && ang >= p.restDeg) {
+      this.moved = true; ev = 4;
+    } else if (j === this.tapAt) {
+      var tu = this.tapUp;
+      if (r.ux[qi] * tu[0] + r.uy[qi] * tu[1] + r.uz[qi] * tu[2] > Math.cos(p.tapStillDeg / DEG)) ev = 3;
+      this.tapAt = -1;
+    }
     var human = this.state > 0;
 
     return {
-      t: i * dt, human: human, reason: reason, state: this.state, gyroState: this.gstate,
+      t: i * dt, human: human, reason: reason, state: this.state, gyroState: this.gstate, event: ev,
       f: { checkErr: chkErr, accShort: accS, accLong: accL, joltAcc: joltA, factorA: factorA, thetaCar: r.thc[qn],
            restAngle: restAngle, excShort: excS, excLong: excL, jolt: joltMax, yawShort: yawS, yawLong: yawL,
            tapNormal: tapN, tapVertical: tapV, tapRock: tapR,
@@ -411,6 +456,7 @@
   };
 
   var api = { Detector: Detector, DEFAULTS: DEFAULTS, REASONS: REASONS, STATES: STATES, GYRO_STATES: GYRO_STATES,
+              EVENTS: EVENTS,
               butter2: butter2 };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.MotionDetector = api;
