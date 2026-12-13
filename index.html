@@ -153,9 +153,20 @@ details ol { margin: 10px 0 0; padding-left: 1.3em; display: flex; flex-directio
     </div>
   </section>
 
+  <div class="msg" id="recover" hidden>
+    <p id="recover-text" style="margin:0 0 8px"></p>
+    <div class="controls">
+      <button id="rec-save" type="button">Save CSV</button>
+      <button id="rec-share" type="button">Share CSV</button>
+      <button id="rec-drop" type="button">Discard</button>
+    </div>
+  </div>
+
   <section class="panel" aria-labelledby="h-rec">
     <h2 id="h-rec">Recording</h2>
-    <p class="muted">Every run is recorded on this phone only. Save it to analyse it later with <span class="mono">tools/replay.py</span>. Positions are not saved, only speed and course.</p>
+    <p class="muted">Every run is recorded on this phone only. Save it to analyse it later with <span class="mono">tools/replay.py</span>. Positions are not saved, only speed and course. </p>
+    <label class="muted" style="display:flex;gap:8px;align-items:flex-start;margin:0 0 10px"><input type="checkbox" id="autosave" style="margin-top:3px">
+      <span>Autosave: keep a copy on this phone every 30 s. If the tab closes or reloads (for example during a phone call), the page offers to save the run when you open it again. The copy stays in this browser only.</span></label>
     <div class="controls">
       <button id="save" type="button" disabled>Save CSV</button>
       <button id="share" type="button" disabled>Share CSV</button>
@@ -273,6 +284,7 @@ details ol { margin: 10px 0 0; padding-left: 1.3em; display: flex; flex-directio
     } catch (e) { show('Could not ask for motion access: ' + e.message); return; }
 
     begin();
+    autosaveBegin();
     window.addEventListener('devicemotion', onMotion);
     if ('geolocation' in navigator) {
       geoId = navigator.geolocation.watchPosition(onGps, onGpsError, { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 });
@@ -288,6 +300,7 @@ details ol { margin: 10px 0 0; padding-left: 1.3em; display: flex; flex-directio
   function stop() {
     running = false;
     window.removeEventListener('devicemotion', onMotion);
+    autosaveEnd();
     if (geoId !== null) { navigator.geolocation.clearWatch(geoId); geoId = null; }
     if (wakeLock) { wakeLock.release().catch(function () {}); wakeLock = null; }
     if (marked) toggleMark();
@@ -513,33 +526,180 @@ details ol { margin: 10px 0 0; padding-left: 1.3em; display: flex; flex-directio
   }
 
   // ---------------- recording export
-  function csv() {
-    var lines = ['# Car Motion Check recording', '# version=2', '# fs=' + (fs || ''), '# started=' + new Date(Date.now() - (lastT || 0) * 1000).toISOString(),
-      '# userAgent=' + navigator.userAgent.replace(/[\r\n,]/g, ' '),
+  function csv(r, meta) {
+    r = r || rec;
+    meta = meta || { fs: fs, started: new Date(Date.now() - (lastT || 0) * 1000).toISOString(), ua: navigator.userAgent };
+    var lines = ['# Car Motion Check recording', '# version=2', '# fs=' + (meta.fs || ''), '# started=' + meta.started,
+      '# userAgent=' + String(meta.ua).replace(/[\r\n,]/g, ' '),
       '# columns: imu,t,ax,ay,az,wx,wy,wz | gps,t,speed_mps,course_deg,accuracy_m | mark,t,on | dec,t,human,reason,event (1 pick-up, 2 put-down, 3 tap, 4 turned in place) | move,t,phone_fwd,phone_right,up,car_fwd,car_left,car_up (m)',
       'kind,t,c1,c2,c3,c4,c5,c6'];
     var f6 = function (v) { return isFinite(v) ? +v.toFixed(6) : ''; };
-    rec.imu.forEach(function (s) { lines.push('imu,' + s.map(f6).join(',')); });
-    rec.gps.forEach(function (g) { lines.push('gps,' + g.map(f6).join(',')); });
-    rec.mark.forEach(function (m) { lines.push('mark,' + f6(m[0]) + ',' + m[1]); });
-    rec.move.forEach(function (m) { lines.push('move,' + f6(m[0]) + ',' + m.slice(1).join(',')); });
-    rec.dec.forEach(function (d) { lines.push('dec,' + f6(d[0]) + ',' + d[1] + ',' + d[2] + ',' + d[3]); });
+    r.imu.forEach(function (s) { lines.push('imu,' + s.map(f6).join(',')); });
+    r.gps.forEach(function (g) { lines.push('gps,' + g.map(f6).join(',')); });
+    r.mark.forEach(function (m) { lines.push('mark,' + f6(m[0]) + ',' + m[1]); });
+    r.move.forEach(function (m) { lines.push('move,' + f6(m[0]) + ',' + m.slice(1).join(',')); });
+    r.dec.forEach(function (d) { lines.push('dec,' + f6(d[0]) + ',' + d[1] + ',' + d[2] + ',' + d[3]); });
     return lines.join('\n') + '\n';
   }
-  function fileName() { var d = new Date(); var p = function (n) { return String(n).padStart(2, '0'); };
+  function fileName(when) { var d = when ? new Date(when) : new Date(); var p = function (n) { return String(n).padStart(2, '0'); };
     return 'carmotion-' + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-' + p(d.getHours()) + p(d.getMinutes()) + '.csv'; }
-  function save() {
-    var blob = new Blob([csv()], { type: 'text/csv' });
-    var a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = fileName();
+  function download(text, name) {
+    var blob = new Blob([text], { type: 'text/csv' });
+    var a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name;
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(function () { URL.revokeObjectURL(a.href); }, 5000);
   }
-  async function share() {
-    var file = new File([csv()], fileName(), { type: 'text/csv' });
+  async function shareText(text, name) {
+    var file = new File([text], name, { type: 'text/csv' });
     try {
       if (navigator.canShare && navigator.canShare({ files: [file] })) await navigator.share({ files: [file], title: 'Car Motion Check recording' });
-      else save();
-    } catch (e) { if (e.name !== 'AbortError') show('Sharing failed: ' + e.message + '. Use Save CSV instead.'); }
+      else download(text, name);
+      return true;
+    } catch (e) { if (e.name !== 'AbortError') show('Sharing failed: ' + e.message + '. Use Save CSV instead.'); return false; }
+  }
+  function save() { download(csv(), fileName()); store.markSaved(runId); }
+  async function share() { if (await shareText(csv(), fileName())) store.markSaved(runId); }
+
+  // ---------------- autosave: a copy of the running recording in IndexedDB on this phone
+  // Every 30 s (and when the page is hidden) the rows recorded since the last flush are
+  // appended as one chunk. After a reload, unsaved runs are offered for saving.
+  var store = (function () {
+    var dbp = null;
+    function open() {
+      if (dbp) return dbp;
+      dbp = new Promise(function (res, rej) {
+        if (!('indexedDB' in window)) { rej(new Error('no IndexedDB')); return; }
+        var q = indexedDB.open('carmotion', 1);
+        q.onupgradeneeded = function () {
+          var db = q.result;
+          db.createObjectStore('runs', { keyPath: 'id' });
+          db.createObjectStore('chunks', { keyPath: ['run', 'seq'] });
+        };
+        q.onsuccess = function () { res(q.result); };
+        q.onerror = function () { rej(q.error); };
+      });
+      return dbp;
+    }
+    function tx(names, mode, fn) {
+      return open().then(function (db) {
+        return new Promise(function (res, rej) {
+          var t = db.transaction(names, mode), out = fn(t);
+          t.oncomplete = function () { res(out && out.result !== undefined ? out.result : out); };
+          t.onerror = t.onabort = function () { rej(t.error); };
+        });
+      });
+    }
+    return {
+      putRun: function (run) { return tx(['runs'], 'readwrite', function (t) { t.objectStore('runs').put(run); }).catch(function () {}); },
+      putChunk: function (run, chunk) {
+        return tx(['runs', 'chunks'], 'readwrite', function (t) {
+          t.objectStore('chunks').put(chunk); t.objectStore('runs').put(run);
+        });
+      },
+      runs: function () { return tx(['runs'], 'readonly', function (t) { return t.objectStore('runs').getAll(); }); },
+      chunks: function (id) {
+        return tx(['chunks'], 'readonly', function (t) {
+          return t.objectStore('chunks').getAll(IDBKeyRange.bound([id, 0], [id, Infinity]));
+        });
+      },
+      markSaved: function (id) {
+        if (!id) return;
+        tx(['runs'], 'readwrite', function (t) {
+          var os = t.objectStore('runs'), g = os.get(id);
+          g.onsuccess = function () { if (g.result) { g.result.saved = true; os.put(g.result); } };
+        }).catch(function () {});
+      },
+      drop: function (id) {
+        return tx(['runs', 'chunks'], 'readwrite', function (t) {
+          t.objectStore('runs').delete(id);
+          t.objectStore('chunks').delete(IDBKeyRange.bound([id, 0], [id, Infinity]));
+        });
+      }
+    };
+  })();
+
+  var runId = null, runMeta = null, flushed = null, seq = 0, flushTimer = null, flushing = false;
+  var KINDS = ['imu', 'gps', 'mark', 'dec', 'move'];
+  function autosaveOn() { return $('autosave').checked; }
+  function autosaveBegin() {
+    if (!autosaveOn()) { runId = null; return; }
+    runId = 'r' + Date.now(); seq = 0; flushing = false;
+    flushed = { imu: 0, gps: 0, mark: 0, dec: 0, move: 0 };
+    runMeta = { id: runId, started: new Date().toISOString(), ua: navigator.userAgent, fs: null, dur: 0, n: 0, saved: false, running: true };
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(function () {});
+    // forget runs that were already saved, so the phone does not fill up
+    store.runs().then(function (rs) { rs.forEach(function (r) { if (r.saved && r.id !== runId) store.drop(r.id).catch(function () {}); }); }).catch(function () {});
+    store.putRun(runMeta);
+    clearInterval(flushTimer); flushTimer = setInterval(flush, 30000);
+  }
+  function flush() {
+    if (!runId || flushing) return;
+    var chunk = { run: runId, seq: seq }, any = false, upto = {};
+    KINDS.forEach(function (k) {
+      upto[k] = rec[k].length;
+      var rows = rec[k].slice(flushed[k], upto[k]);
+      if (rows.length) any = true;
+      if (k === 'imu') {                      // compact: 7 numbers per row
+        var f = new Float64Array(rows.length * 7);
+        rows.forEach(function (s, i) { f.set(s, i * 7); });
+        chunk.imu = f;
+      } else chunk[k] = rows;
+    });
+    runMeta.fs = fs; runMeta.dur = lastT || 0; runMeta.n = upto.imu; runMeta.running = running;
+    if (!any) { store.putRun(runMeta); return; }
+    flushing = true;
+    var id = runId;
+    store.putChunk(Object.assign({}, runMeta), chunk).then(function () {
+      if (id !== runId) return;
+      flushed = upto; seq++;
+    }).catch(function () { /* keep the rows; the next flush retries them */ })
+      .then(function () { flushing = false; });
+  }
+  function autosaveEnd() { clearInterval(flushTimer); flushTimer = null; flush(); }
+  try { $('autosave').checked = localStorage.getItem('carmotion-autosave') === '1'; } catch (e) { /* default: off */ }
+  $('autosave').addEventListener('change', function () {
+    try { localStorage.setItem('carmotion-autosave', autosaveOn() ? '1' : '0'); } catch (e) { /* optional */ }
+    if (autosaveOn() && running && !runId) {           // turned on during a run: copy it from the start
+      autosaveBegin(); runMeta.started = new Date(Date.now() - (lastT || 0) * 1000).toISOString(); flush();
+    } else if (!autosaveOn() && runId) {               // turned off: stop and forget this run's copy
+      clearInterval(flushTimer); flushTimer = null; var id = runId; runId = null; store.drop(id).catch(function () {});
+    }
+  });
+  document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'hidden') flush(); });
+  window.addEventListener('pagehide', flush);
+
+  function fmtDur(sec) { var m = Math.round(sec / 60); return m < 1 ? 'less than 1 min' : m < 60 ? m + ' min' : Math.floor(m / 60) + ' h ' + (m % 60) + ' min'; }
+  async function rebuild(run) {
+    var cs = await store.chunks(run.id), r = { imu: [], gps: [], mark: [], dec: [], move: [] };
+    cs.sort(function (a, b) { return a.seq - b.seq; });
+    cs.forEach(function (c) {
+      for (var i = 0; i + 7 <= c.imu.length; i += 7) r.imu.push(Array.prototype.slice.call(c.imu, i, i + 7));
+      ['gps', 'mark', 'dec', 'move'].forEach(function (k) { if (c[k]) Array.prototype.push.apply(r[k], c[k]); });
+    });
+    return r;
+  }
+  async function offerRecovery() {
+    var rs;
+    try { rs = await store.runs(); } catch (e) { return; }
+    rs = rs.filter(function (r) { return !r.saved && r.n > 0 && r.id !== runId; })
+           .sort(function (a, b) { return a.started < b.started ? 1 : -1; });
+    if (!rs.length) { $('recover').hidden = true; return; }
+    var run = rs[0], when = new Date(run.started);
+    $('recover-text').textContent = 'An unsaved recording was found: started ' + when.toLocaleString() + ', ' + fmtDur(run.dur) +
+      ' (copy up to the last 30 s). Save it before you start a new run.' + (rs.length > 1 ? ' ' + (rs.length - 1) + ' more after this one.' : '');
+    $('recover').hidden = false;
+    var text = null;
+    async function getText() {
+      if (text === null) text = csv(await rebuild(run), { fs: run.fs, started: run.started, ua: run.ua });
+      return text;
+    }
+    $('rec-save').onclick = async function () { download(await getText(), fileName(run.started)); store.markSaved(run.id); setTimeout(offerRecovery, 1000); };
+    $('rec-share').onclick = async function () { if (await shareText(await getText(), fileName(run.started))) { store.markSaved(run.id); setTimeout(offerRecovery, 1000); } };
+    $('rec-drop').onclick = function () {
+      if ($('rec-drop').dataset.sure !== '1') { $('rec-drop').dataset.sure = '1'; $('rec-drop').textContent = 'Tap again to discard'; return; }
+      $('rec-drop').dataset.sure = ''; $('rec-drop').textContent = 'Discard';
+      store.drop(run.id).then(offerRecovery, offerRecovery);
+    };
   }
 
   async function requestWake() {
@@ -552,6 +712,7 @@ details ol { margin: 10px 0 0; padding-left: 1.3em; display: flex; flex-directio
   $('save').addEventListener('click', save);
   $('share').addEventListener('click', share);
   uiTimer = setInterval(refresh, 200);
+  if (!/^#selftest/.test(location.hash)) offerRecovery();
 })();
 </script>
 </body>
