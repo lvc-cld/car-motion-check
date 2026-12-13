@@ -147,6 +147,7 @@ details ol { margin: 10px 0 0; padding-left: 1.3em; display: flex; flex-directio
       <div class="kv"><span class="k">Gravity in phone axes</span><span class="v" id="k-up">–</span></div>
       <div class="kv"><span class="k">Gyroscope</span><span class="v" id="k-gyro">–</span></div>
       <div class="kv"><span class="k">Gyroscope vs accelerometer</span><span class="v" id="k-chk">–</span></div>
+      <div class="kv"><span class="k">Car direction</span><span class="v" id="k-cardir">–</span></div>
       <div class="kv"><span class="k">Events</span><span class="v" id="k-ev">–</span></div>
       <div class="kv"><span class="k">Recorded</span><span class="v" id="k-rec">–</span></div>
     </div>
@@ -177,6 +178,7 @@ details ol { margin: 10px 0 0; padding-left: 1.3em; display: flex; flex-directio
       <li>Pick it up again and put it down flat somewhere else. Expect <b>Put-down</b> after about 8 s of lying still.</li>
       <li>Lean the phone against something so that the screen is upright. Tap the screen a few times. Expect one <b>Tap</b> event per tap, 0.3 s after it.</li>
       <li>Turn the phone by 10–25° in its place and let go. Expect <b>Moved in place</b>.</li>
+      <li>Direction: pick the phone up with a clear move to one side, for example 20 cm to the left and up. About 1 s after the move starts, the event shows the direction, for example <b>Pick-up → Left 18 cm, Up 15 cm (phone)</b>. Without a car, directions are relative to the phone as it lay: <b>Forward</b> is toward its top edge (or away from you, if the screen faced you), <b>Right</b> is toward its right edge.</li>
       <li>Knock on the table next to the phone. This acts like a road shock. It should mostly stay <b>Car only</b>.</li>
       <li>Turn the phone slowly on the table, like a car turning. Without GPS speed, a slow flat turn is treated as the car.</li>
     </ol>
@@ -188,6 +190,7 @@ details ol { margin: 10px 0 0; padding-left: 1.3em; display: flex; flex-directio
       <li>Fix the phone in a holder or lay it on the console, then press Start before driving.</li>
       <li>Drive normally for 5 minutes, including turns, braking and a rough road. Count the false <b>Human</b> results.</li>
       <li>The passenger presses <b>Mark</b>, handles the phone, then presses <b>Mark</b> again. Marked time is the ground truth.</li>
+      <li>After a few braking and speeding-up events, <b>Car direction</b> in the Sensors panel shows <b>learned</b>. Directions then say <b>(car)</b>: Left means the driver side (left-hand-drive cars).</li>
       <li>Save the CSV after the drive.</li>
     </ol>
   </details>
@@ -205,9 +208,26 @@ details ol { margin: 10px 0 0; padding-left: 1.3em; display: flex; flex-directio
   var REASON_BITS = [64, 1, 2, 4, 8, 16, 32];
   var EVENT_TEXT = { 1: 'Pick-up', 2: 'Put-down', 3: 'Tap', 4: 'Moved in place' };
   var evCount = { 1: 0, 2: 0, 3: 0, 4: 0 }, lastEv = null;
+  // direction of a move: m = [forward, side (left +), up] in metres
+  var SECTORS = ['Forward', 'Forward-left', 'Left', 'Back-left', 'Back', 'Back-right', 'Right', 'Forward-right'];
+  function dirText(mv) {
+    var car = !!mv.car, m = car ? mv.car : [mv.phone[0], -mv.phone[1], mv.phone[2]];
+    var h = Math.hypot(m[0], m[1]), parts = [];
+    if (h >= 0.04) {
+      var k = Math.round(Math.atan2(m[1], m[0]) / (Math.PI / 4));
+      var name = SECTORS[(k % 8 + 8) % 8];
+      if (car && name === 'Left') name = 'Left (driver side)';
+      if (car && name === 'Right') name = 'Right (passenger side)';
+      parts.push(name + ' ' + Math.round(h * 100) + ' cm');
+    }
+    if (Math.abs(m[2]) >= 0.04) parts.push((m[2] > 0 ? 'Up ' : 'Down ') + Math.round(Math.abs(m[2]) * 100) + ' cm');
+    if (!parts.length) return 'direction unclear';
+    return parts.join(', ') + (car ? ' (car)' : ' (phone)');
+  }
 
   var running = false, det = null, warm = [], t0 = null, lastT = null, fs = null;
-  var rec = { imu: [], gps: [], mark: [], dec: [] };
+  var rec = { imu: [], gps: [], mark: [], dec: [], move: [] };
+  var lastDir = null;
   var marked = false, lastDec = null, lastGps = null, wakeLock = null;
   var events = [], cur = null, uiTimer = null;
 
@@ -280,7 +300,7 @@ details ol { margin: 10px 0 0; padding-left: 1.3em; display: flex; flex-directio
   function resetDetector() { det = null; warm = []; fs = null; lastDec = null; }
 
   function begin() {
-    rec = { imu: [], gps: [], mark: [], dec: [] }; events = []; cur = null; renderLog();
+    rec = { imu: [], gps: [], mark: [], dec: [], move: [] }; evCount = { 1: 0, 2: 0, 3: 0, 4: 0 }; lastEv = null; lastDir = null; events = []; cur = null; renderLog();
     t0 = null; lastT = null; lastGps = null; pendingGps = null;
     running = true; resetDetector();
   }
@@ -306,10 +326,10 @@ details ol { margin: 10px 0 0; padding-left: 1.3em; display: flex; flex-directio
       stop();
       out.textContent = JSON.stringify({ samples: rec.imu.length, fs: fs, decisions: rec.dec.length, human: hum,
         py_decisions: d.py_decisions, py_human: d.py_human, events: events.filter(function (e) { return e.kind === 'human'; }).length,
-        py_events: d.py_events, ev_counts: evCount, py_ev_counts: d.py_ev_counts, gyro_state: gst, py_gyro_state: d.py_gyro_state, csv_lines: csv().split('\n').length });
+        py_events: d.py_events, ev_counts: evCount, py_ev_counts: d.py_ev_counts, moves: rec.move.map(function (m) { return m.slice(1, 4).map(function (v) { return +v.toFixed(3); }); }), py_moves: d.py_moves.map(function (m) { return m.slice(1); }), gyro_state: gst, py_gyro_state: d.py_gyro_state, csv_lines: csv().split('\n').length });
       function finish() {
         out.textContent = JSON.stringify({ decisions: rec.dec.length, human: hum, py_decisions: d.py_decisions,
-          py_human: d.py_human, ev_counts: evCount, py_ev_counts: d.py_ev_counts, gyro_state: gst, py_gyro_state: d.py_gyro_state, warning_shown: !$('gyro-warn').hidden });
+          py_human: d.py_human, ev_counts: evCount, py_ev_counts: d.py_ev_counts, moves: rec.move.map(function (m) { return m.slice(1, 4).map(function (v) { return +v.toFixed(3); }); }), py_moves: d.py_moves.map(function (m) { return m.slice(1); }), gyro_state: gst, py_gyro_state: d.py_gyro_state, warning_shown: !$('gyro-warn').hidden });
       }
     } catch (e) { out.textContent = 'SELFTEST ERROR ' + e.message; }
   }
@@ -369,6 +389,12 @@ details ol { margin: 10px 0 0; padding-left: 1.3em; display: flex; flex-directio
   function onDecision(d, tRel) {
     lastDec = d;
     rec.dec.push([tRel, d.human ? 1 : 0, d.reason, d.event || 0]);
+    if (d.move) {
+      var txt = dirText(d.move), mv = d.move, nf = function (v) { return +v.toFixed(3); };
+      rec.move.push([tRel].concat(mv.phone.map(nf), mv.car ? mv.car.map(nf) : ['', '', '']));
+      events.unshift({ kind: 'dir', t: tRel, text: txt });
+      lastDir = { t: tRel, text: txt }; renderLog();
+    }
     if (d.event) {
       evCount[d.event]++;
       lastEv = { code: d.event, t: tRel };
@@ -403,6 +429,8 @@ details ol { margin: 10px 0 0; padding-left: 1.3em; display: flex; flex-directio
       var x = document.createElement('span');
       if (ev.kind === 'ev') {
         x.className = 'e'; x.textContent = EVENT_TEXT[ev.code];
+      } else if (ev.kind === 'dir') {
+        x.className = 'e'; x.textContent = '→ Moved: ' + ev.text;
       } else if (ev.kind === 'human') {
         var names = REASON_BITS.filter(function (b) { return ev.reasons & b; }).map(function (b) { return REASON_TEXT[b]; });
         x.className = 'h'; x.textContent = 'Human, ' + ev.dur.toFixed(1) + ' s: ' + names.join(', ');
@@ -429,9 +457,12 @@ details ol { margin: 10px 0 0; padding-left: 1.3em; display: flex; flex-directio
     var evEl = $('event');
     if (lastEv) {
       var age = lastT - lastEv.t;
-      evEl.textContent = (age < 3 ? '● ' : 'Last: ') + EVENT_TEXT[lastEv.code] + ' · ' + fmtT(lastEv.t);
+      var dtx = lastDir && Math.abs(lastDir.t - lastEv.t) < 3 && (lastEv.code === 1 || lastEv.code === 4) ? ' → ' + lastDir.text : '';
+      evEl.textContent = (age < 3 ? '● ' : 'Last: ') + EVENT_TEXT[lastEv.code] + ' · ' + fmtT(lastEv.t) + dtx;
       evEl.className = age < 3 ? 'event fresh' : 'event';
     }
+    $('k-cardir').textContent = d.gyroState !== 1 ? 'off (gyroscope unreliable)' : d.carDir.ok ? 'learned: Left/Right relative to the car' :
+      'learning from braking and speeding up (' + d.carDir.n + '/' + MD.DEFAULTS.learnN + '); until then phone directions';
     $('k-ev').textContent = 'pick-up ' + evCount[1] + ' · put-down ' + evCount[2] + ' · tap ' + evCount[3] + ' · moved ' + evCount[4];
     $('sub').textContent = 'Running · ' + fmtT(lastT);
     if (d.human && d.state === 2) {
@@ -480,12 +511,13 @@ details ol { margin: 10px 0 0; padding-left: 1.3em; display: flex; flex-directio
   function csv() {
     var lines = ['# Car Motion Check recording', '# version=1', '# fs=' + (fs || ''), '# started=' + new Date(Date.now() - (lastT || 0) * 1000).toISOString(),
       '# userAgent=' + navigator.userAgent.replace(/[\r\n,]/g, ' '),
-      '# columns: imu,t,ax,ay,az,wx,wy,wz | gps,t,speed_mps,course_deg,accuracy_m | mark,t,on | dec,t,human,reason,event (1 pick-up, 2 put-down, 3 tap, 4 moved in place)',
+      '# columns: imu,t,ax,ay,az,wx,wy,wz | gps,t,speed_mps,course_deg,accuracy_m | mark,t,on | dec,t,human,reason,event (1 pick-up, 2 put-down, 3 tap, 4 moved in place) | move,t,phone_fwd,phone_right,up,car_fwd,car_left,car_up (m)',
       'kind,t,c1,c2,c3,c4,c5,c6'];
     var f6 = function (v) { return isFinite(v) ? +v.toFixed(6) : ''; };
     rec.imu.forEach(function (s) { lines.push('imu,' + s.map(f6).join(',')); });
     rec.gps.forEach(function (g) { lines.push('gps,' + g.map(f6).join(',')); });
     rec.mark.forEach(function (m) { lines.push('mark,' + f6(m[0]) + ',' + m[1]); });
+    rec.move.forEach(function (m) { lines.push('move,' + f6(m[0]) + ',' + m.slice(1).join(',')); });
     rec.dec.forEach(function (d) { lines.push('dec,' + f6(d[0]) + ',' + d[1] + ',' + d[2] + ',' + d[3]); });
     return lines.join('\n') + '\n';
   }

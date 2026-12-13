@@ -25,6 +25,9 @@
     restDeg: 10.0, stillDeg: 1.5, stillTime: 8.0, maxQuiet: 30.0, flatDeg: 15.0,
     // events: pick-up, put-down, tap, moved
     pickDeg: 25.0, tapConfirm: 0.3, tapStillDeg: 3.0, calmWin: 0.5, calmDeg: 2.0,
+    // direction of a move, and learning the car's forward direction from GPS speed changes
+    dirPre: 0.5, dirRef: 0.5, dirAfter: 0.8,
+    learnMinSpeed: 1.0, learnMinAcc: 0.3, learnGap: 1.5, learnW: 2.0, learnN: 5, learnConsist: 0.5,
     // gyroscope check against the accelerometer, and accelerometer-only mode
     accLpHz: 1.0, gbaseTau: 30.0, accMargin: 0.3, checkSpan: 2.0, checkCarDeg: 4.0, checkWin: 20.0,
     checkMin: 10.0, checkYawDeg: 5.0, checkTrust: 15.0, checkMotionDeg: 1.0,
@@ -72,6 +75,72 @@
   function angleDeg(a0, a1, a2, b0, b1, b2) {
     return Math.acos(Math.max(-1, Math.min(1, a0 * b0 + a1 * b1 + a2 * b2))) * DEG;
   }
+  /* Rotation matrix of a rotation vector; same arithmetic as _rodrigues in detector.py. */
+  function rodrigues(wx, wy, wz) {
+    var th = Math.sqrt(wx * wx + wy * wy + wz * wz);
+    if (th < 1e-12) return [[1.0, -wz, wy], [wz, 1.0, -wx], [-wy, wx, 1.0]];
+    var kx = wx / th, ky = wy / th, kz = wz / th, c = Math.cos(th), sn = Math.sin(th), C = 1 - c;
+    return [[c + kx * kx * C, kx * ky * C - kz * sn, kx * kz * C + ky * sn],
+            [ky * kx * C + kz * sn, c + ky * ky * C, ky * kz * C - kx * sn],
+            [kz * kx * C - ky * sn, kz * ky * C + kx * sn, c + kz * kz * C]];
+  }
+
+  /* Displacement from sample s0 to i in the phone frame of s0, with a zero-velocity update (move_vector). */
+  function moveVector(r, N, dt, s0, i, nref) {
+    var gx = 0, gy = 0, gz = 0, k, q;
+    for (k = s0 - nref; k < s0; k++) { q = k % N; gx += r.rax[q]; gy += r.ray[q]; gz += r.raz[q]; }
+    gx /= nref; gy /= nref; gz /= nref;
+    var R = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    var vx = 0, vy = 0, vz = 0, dx = 0, dy = 0, dz = 0;
+    for (k = s0; k <= i; k++) {
+      q = k % N;
+      var a0 = r.rax[q], a1 = r.ray[q], a2 = r.raz[q];
+      var lx = R[0][0] * a0 + R[0][1] * a1 + R[0][2] * a2 - gx;
+      var ly = R[1][0] * a0 + R[1][1] * a1 + R[1][2] * a2 - gy;
+      var lz = R[2][0] * a0 + R[2][1] * a1 + R[2][2] * a2 - gz;
+      vx += lx * dt; vy += ly * dt; vz += lz * dt;
+      dx += vx * dt; dy += vy * dt; dz += vz * dt;
+      var Q = rodrigues(r.rwx[q] * dt, r.rwy[q] * dt, r.rwz[q] * dt), M = [];
+      for (var a = 0; a < 3; a++) {
+        M.push([0, 1, 2].map(function (c) { return R[a][0] * Q[0][c] + R[a][1] * Q[1][c] + R[a][2] * Q[2][c]; }));
+      }
+      R = M;
+    }
+    var c = dt * (i + 1 - s0 + 1) / 2.0;
+    return [dx - vx * c, dy - vy * c, dz - vz * c];
+  }
+
+  /* [forward, right, up] in phone terms and [forward, left, up] in car terms (move_axes in detector.py). */
+  function moveAxes(d, u, fwdCar) {
+    var ux = u[0], uy = u[1], uz = u[2];
+    var ver = d[0] * ux + d[1] * uy + d[2] * uz;
+    var hx = d[0] - ver * ux, hy = d[1] - ver * uy, hz = d[2] - ver * uz;
+    var rx = 1.0 - ux * ux, ry = -ux * uy, rz = -ux * uz, fx, fy, fz;
+    var nr = Math.sqrt(rx * rx + ry * ry + rz * rz);
+    if (nr >= 0.3) {
+      rx /= nr; ry /= nr; rz /= nr;
+      fx = uy * rz - uz * ry; fy = uz * rx - ux * rz; fz = ux * ry - uy * rx;
+    } else {
+      fx = -uy * ux; fy = 1.0 - uy * uy; fz = -uy * uz;
+      var nf = Math.sqrt(fx * fx + fy * fy + fz * fz);
+      fx /= nf; fy /= nf; fz /= nf;
+      rx = fy * uz - fz * uy; ry = fz * ux - fx * uz; rz = fx * uy - fy * ux;
+    }
+    var out = { phone: [hx * fx + hy * fy + hz * fz, hx * rx + hy * ry + hz * rz, ver], car: null };
+    if (fwdCar) {
+      var cx = fwdCar[0], cy = fwdCar[1], cz = fwdCar[2];
+      var cv = cx * ux + cy * uy + cz * uz;
+      cx -= cv * ux; cy -= cv * uy; cz -= cv * uz;
+      var nc = Math.sqrt(cx * cx + cy * cy + cz * cz);
+      if (nc > 1e-6) {
+        cx /= nc; cy /= nc; cz /= nc;
+        var lx = uy * cz - uz * cy, ly = uz * cx - ux * cz, lz = ux * cy - uy * cx;
+        out.car = [hx * cx + hy * cy + hz * cz, hx * lx + hy * ly + hz * lz, ver];
+      }
+    }
+    return out;
+  }
+
   function band(lo, hi, fs) { return new Filter([butter2('high', lo, fs), butter2('low', hi, fs)]); }
 
   function median(arr) {
@@ -110,10 +179,16 @@
     this.wc5 = Math.max(1, Math.round(p.calmWin * fs));
     this.picked = false; this.moved = false; this.tapAt = -1; this.tapUp = null; this.calm = 0; this.settle = 0;
     this.prevReason = 0;
+    this.lgap = Math.round(p.learnGap * fs);
+    this.npre = Math.round(p.dirPre * fs); this.nref = Math.round(p.dirRef * fs);
+    this.kdir = Math.max(1, Math.round(p.dirAfter / p.hop));
+    this.lpend = []; this.lprev = null; this.clean = false;
+    this.ls = [0, 0, 0]; this.lw = 0; this.ln = 0;
+    this.epI = 0; this.dirAt = -1;
     this.tanLim = Math.tan(p.yawAxisDeg / DEG);
     var N = this.N = this.wl + this.dly + 2;
     var names = ['gx', 'gy', 'gz', 'ux', 'uy', 'uz', 'wv', 'jolt', 'tn', 'tv', 'rock', 'psi', 'znl',
-                 'ax_', 'ay_', 'az_', 'thc', 'thg', 'ja', 'clx', 'cly', 'clz'];
+                 'ax_', 'ay_', 'az_', 'thc', 'thg', 'ja', 'clx', 'cly', 'clz', 'rax', 'ray', 'raz', 'rwx', 'rwy', 'rwz'];
     this.r = {};
     for (var n = 0; n < names.length; n++) this.r[names[n]] = new Float64Array(N);
 
@@ -146,6 +221,7 @@
     var p = this.p, dt = this.dt, i = ++this.i, N = this.N, r = this.r, q = i % N;
     if (!this.g) this.g = [ax, ay, az];
     var g = this.g;
+    r.rax[q] = ax; r.ray[q] = ay; r.raz[q] = az; r.rwx[q] = wx; r.rwy[q] = wy; r.rwz[q] = wz;
     // gravity filter: rotate with the gyro, correct slowly from the accelerometer when calm
     var cx = wy * g[2] - wz * g[1], cy = wz * g[0] - wx * g[2], cz = wx * g[1] - wy * g[0];
     g[0] -= cx * dt; g[1] -= cy * dt; g[2] -= cz * dt;
@@ -201,6 +277,7 @@
    * optional course accuracy in degrees. Call it right after push() of the sample at that time. */
   Detector.prototype.addGps = function (t, speed, courseDeg, courseSdDeg) {
     var p = this.p;
+    this.lpend.push([Math.round(t * this.fs), speed]);     // for learning the car's forward direction
     if (!(isFinite(courseDeg) && speed >= p.minSpeed)) return;
     var gi = Math.round(t * this.fs);
     if (gi > this.i || gi < this.i - this.N + 1 || gi < 0) return;
@@ -381,6 +458,28 @@
     if (this.prevOk !== null && gyroOk !== this.prevOk) {
       this.state = 0; this.quiet = 0; this.very = 0;   // measuring mode changed: start the memory again
       this.picked = false; this.moved = false; this.tapAt = -1; this.settle = 0; this.rest = null;
+      this.ls = [0, 0, 0]; this.lw = 0; this.ln = 0; this.dirAt = -1;
+    }
+    // learn the car's forward direction: horizontal force vs GPS speed change
+    while (this.lpend.length && this.lpend[0][0] <= i) {
+      var fix = this.lpend.shift(), gk = fix[0], vk = fix[1];
+      if (this.lprev !== null && this.clean && gyroOk) {
+        var gk0 = this.lprev[0], v0 = this.lprev[1];
+        if (gk - gk0 > 0 && gk - gk0 <= this.lgap && gk0 + 1 > i - N && isFinite(vk) && isFinite(v0) &&
+            Math.min(vk, v0) >= p.learnMinSpeed) {
+          var aG = (vk - v0) / ((gk - gk0) / this.fs);
+          if (Math.abs(aG) >= p.learnMinAcc) {
+            var sfx = 0, sfy = 0, sfz = 0, cnt = gk - gk0;
+            for (var qq = gk0 + 1; qq <= gk; qq++) { var q3 = qq % N; sfx += r.rax[q3]; sfy += r.ray[q3]; sfz += r.raz[q3]; }
+            sfx /= cnt; sfy /= cnt; sfz /= cnt;
+            var qg = gk % N, u0 = r.ux[qg], u1 = r.uy[qg], u2 = r.uz[qg];
+            var fv = sfx * u0 + sfy * u1 + sfz * u2;
+            this.ls[0] += aG * (sfx - fv * u0); this.ls[1] += aG * (sfy - fv * u1); this.ls[2] += aG * (sfz - fv * u2);
+            this.lw += aG * aG; this.ln++;
+          }
+        }
+      }
+      this.lprev = [gk, vk]; this.clean = true;
     }
     this.prevOk = gyroOk;
     var was = this.state, tiltBits = gyroOk ? 3 : 48;
@@ -410,6 +509,7 @@
         this.rest = [r.ux[qr], r.uy[qr], r.uz[qr]];
         this.restA = [r.ax_[qr], r.ay_[qr], r.az_[qr]];
         this.picked = false; this.moved = false;
+        this.epI = i; this.dirAt = j + this.kdir;
         ang = restAng();
       }
       this.state = 1; this.quiet = 0; this.very = 0;
@@ -419,11 +519,26 @@
       if (gyroOk) this.very = (excL < p.stillDeg && Math.abs(r.uz[qi]) > cosFlat) ? this.very + 1 : 0;
       else this.very = (accL < p.accStillDeg && Math.abs(r.az_[qi]) > cosFlat) ? this.very + 1 : 0;
       if (this.quiet >= this.kh && ang < p.restDeg) this.state = 0;
-      else if (this.very >= this.ks) this.state = 0;
-      else if (this.quiet >= this.kq) this.state = 0;
+      else if (this.very >= this.ks) { this.state = 0; this.ls = [0, 0, 0]; this.lw = 0; this.ln = 0; }
+      else if (this.quiet >= this.kq) { this.state = 0; this.ls = [0, 0, 0]; this.lw = 0; this.ln = 0; }
       else this.state = this.quiet >= this.kh ? 2 : 1;
     }
     if (this.state) restAngle = ang;
+    if (this.state || !gyroOk) this.clean = false;
+    // direction of the move, from the hand's acceleration
+    var move = null;
+    if (j === this.dirAt) {
+      if (this.state && gyroOk && (this.picked || ang >= p.restDeg)) {
+        var s0 = this.epI - this.npre;
+        var dv = moveVector(r, N, this.dt, s0, i, this.nref);
+        var ln_ = Math.sqrt(this.ls[0] * this.ls[0] + this.ls[1] * this.ls[1] + this.ls[2] * this.ls[2]);
+        var learned = this.ln >= p.learnN && this.lw >= p.learnW && ln_ >= p.learnConsist * this.lw;
+        var q0 = s0 % N;
+        move = moveAxes(dv, [r.ux[q0], r.uy[q0], r.uz[q0]],
+                        learned ? [this.ls[0] / ln_, this.ls[1] / ln_, this.ls[2] / ln_] : null);
+      }
+      this.dirAt = -1;
+    }
     // events: 1 pick-up, 2 put-down, 3 tap, 4 moved (turned in its place, no pick-up)
     var ev = 0;
     if (reason & 7) this.tapAt = -1;                   // a tilt or turn follows: not a plain tap
@@ -438,6 +553,7 @@
       this.picked = false; this.moved = false; this.tapAt = -1;
     } else if (this.state && !this.picked && !this.moved && this.calm >= this.kh && ang >= p.restDeg) {
       this.moved = true; ev = 4;
+      this.ls = [0, 0, 0]; this.lw = 0; this.ln = 0;          // new pose in the car: learn forward again
     } else if (j === this.tapAt) {
       var tu = this.tapUp;
       if (r.ux[qi] * tu[0] + r.uy[qi] * tu[1] + r.uz[qi] * tu[2] > Math.cos(p.tapStillDeg / DEG)) ev = 3;
@@ -446,7 +562,9 @@
     var human = this.state > 0;
 
     return {
-      t: i * dt, human: human, reason: reason, state: this.state, gyroState: this.gstate, event: ev,
+      t: i * dt, human: human, reason: reason, state: this.state, gyroState: this.gstate, event: ev, move: move,
+      carDir: { n: this.ln, ok: this.ln >= p.learnN && this.lw >= p.learnW &&
+        Math.sqrt(this.ls[0] * this.ls[0] + this.ls[1] * this.ls[1] + this.ls[2] * this.ls[2]) >= p.learnConsist * this.lw },
       f: { checkErr: chkErr, accShort: accS, accLong: accL, joltAcc: joltA, factorA: factorA, thetaCar: r.thc[qn],
            restAngle: restAngle, excShort: excS, excLong: excL, jolt: joltMax, yawShort: yawS, yawLong: yawL,
            tapNormal: tapN, tapVertical: tapV, tapRock: tapR,
