@@ -24,7 +24,7 @@
     tapJoltRel: 2.0, tapMinTilt: 0.5, hold: 1.0,
     restDeg: 10.0, stillDeg: 1.5, stillTime: 8.0, maxQuiet: 30.0, flatDeg: 15.0,
     // events: pick-up, put-down, tap, moved
-    pickDeg: 25.0, tapConfirm: 0.3, tapStillDeg: 3.0, calmWin: 0.5, calmDeg: 2.0,
+    pickDeg: 25.0, liftM: 0.08, liftWin: 1.0, liftRef: 1.0, shiftM: 0.12, tapConfirm: 0.3, tapStillDeg: 3.0, calmWin: 0.5, calmDeg: 2.0,
     // direction of a move, and learning the car's forward direction from GPS speed changes
     dirPre: 0.5, dirRef: 0.5, dirAfter: 0.8,
     learnMinSpeed: 1.0, learnMinAcc: 0.3, learnGap: 1.5, learnW: 2.0, learnN: 5, learnConsist: 0.5,
@@ -86,7 +86,7 @@
   }
 
   /* Displacement from sample s0 to i in the phone frame of s0, with a zero-velocity update (move_vector). */
-  function moveVector(r, N, dt, s0, i, nref) {
+  function moveVector(r, N, dt, s0, i, nref, noZupt) {
     var gx = 0, gy = 0, gz = 0, k, q;
     for (k = s0 - nref; k < s0; k++) { q = k % N; gx += r.rax[q]; gy += r.ray[q]; gz += r.raz[q]; }
     gx /= nref; gy /= nref; gz /= nref;
@@ -105,6 +105,10 @@
         M.push([0, 1, 2].map(function (c) { return R[a][0] * Q[0][c] + R[a][1] * Q[1][c] + R[a][2] * Q[2][c]; }));
       }
       R = M;
+    }
+    if (noZupt) {        // lift: displacement along the measured gravity direction
+      var gn = Math.sqrt(gx * gx + gy * gy + gz * gz);
+      return (dx * gx + dy * gy + dz * gz) / gn;
     }
     var c = dt * (i + 1 - s0 + 1) / 2.0;
     return [dx - vx * c, dy - vy * c, dz - vz * c];
@@ -184,7 +188,8 @@
     this.kdir = Math.max(1, Math.round(p.dirAfter / p.hop));
     this.lpend = []; this.lprev = null; this.clean = false;
     this.ls = [0, 0, 0]; this.lw = 0; this.ln = 0;
-    this.epI = 0; this.dirAt = -1;
+    this.epI = 0; this.dirAt = -1; this.epJ = 0; this.epBits = 0;
+    this.klift = Math.max(1, Math.round(p.liftWin / p.hop)); this.nlref = Math.round(p.liftRef * fs);
     this.tanLim = Math.tan(p.yawAxisDeg / DEG);
     var N = this.N = this.wl + this.dly + 2;
     var names = ['gx', 'gy', 'gz', 'ux', 'uy', 'uz', 'wv', 'jolt', 'tn', 'tv', 'rock', 'psi', 'znl',
@@ -509,7 +514,7 @@
         this.rest = [r.ux[qr], r.uy[qr], r.uz[qr]];
         this.restA = [r.ax_[qr], r.ay_[qr], r.az_[qr]];
         this.picked = false; this.moved = false;
-        this.epI = i; this.dirAt = j + this.kdir;
+        this.epI = i; this.epJ = j; this.dirAt = j + this.kdir; this.epBits = 0;
         ang = restAng();
       }
       this.state = 1; this.quiet = 0; this.very = 0;
@@ -526,11 +531,16 @@
     if (this.state) restAngle = ang;
     if (this.state || !gyroOk) this.clean = false;
     // direction of the move, from the hand's acceleration
-    var move = null;
+    var move = null, shifted = false;
+    if (this.state) this.epBits |= reason;
     if (j === this.dirAt) {
-      if (this.state && gyroOk && (this.picked || ang >= p.restDeg)) {
-        var s0 = this.epI - this.npre;
-        var dv = moveVector(r, N, this.dt, s0, i, this.nref);
+      var s0 = this.epI - this.npre, dv = null;
+      if (this.state && gyroOk) {
+        dv = moveVector(r, N, this.dt, s0, i, this.nref, false);
+        // taps alone do not count: a tap episode has no tilt or turn signal
+        shifted = !!(this.epBits & 7) && Math.sqrt(dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]) >= p.shiftM;
+      }
+      if (this.state && gyroOk && (this.picked || ang >= p.restDeg || shifted)) {
         var ln_ = Math.sqrt(this.ls[0] * this.ls[0] + this.ls[1] * this.ls[1] + this.ls[2] * this.ls[2]);
         var learned = this.ln >= p.learnN && this.lw >= p.learnW && ln_ >= p.learnConsist * this.lw;
         var q0 = s0 % N;
@@ -546,7 +556,11 @@
       this.tapAt = j + this.kt; this.tapUp = [r.ux[qi], r.uy[qi], r.uz[qi]];
     }
     this.prevReason = reason;
-    if (this.state && !this.picked && ang >= p.pickDeg) {
+    var lifted = false;
+    if (this.state && gyroOk && !this.picked && j - this.epJ <= this.klift && (this.epBits & 7)) {
+      lifted = moveVector(r, N, this.dt, this.epI - this.npre, i, this.nlref, true) >= p.liftM;
+    }
+    if (this.state && !this.picked && (ang >= p.pickDeg || lifted || shifted)) {
       this.picked = true; ev = 1;
     } else if (was && this.state === 0) {
       if (this.picked) ev = 2;
