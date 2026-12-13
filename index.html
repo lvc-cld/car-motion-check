@@ -320,7 +320,7 @@ details ol { margin: 10px 0 0; padding-left: 1.3em; display: flex; flex-directio
         var a = d.acc[i], w = d.gyro[i];
         onMotion({ timeStamp: 5000 + i * 1000 / d.fs,
           accelerationIncludingGravity: { x: a[0], y: a[1], z: a[2] },
-          rotationRate: { alpha: w[2] * R, beta: w[0] * R, gamma: w[1] * R } });
+          rotationRate: { alpha: w[0] * R, beta: w[1] * R, gamma: w[2] * R } });
       }
       refresh();
       var hum = rec.dec.filter(function (x) { return x[1]; }).length;
@@ -348,7 +348,9 @@ details ol { margin: 10px 0 0; padding-left: 1.3em; display: flex; flex-directio
     var t = e.timeStamp / 1000;
     if (t0 === null) t0 = t;
     var D = Math.PI / 180;
-    var s = [t - t0, a.x, a.y, a.z, r.beta * D, r.gamma * D, r.alpha * D];   // rotation about x, y, z
+    // Chrome on Android gives alpha, beta, gamma as rotation rates about the phone's x, y, z axes
+    // (checked on a real recording: this order matches the accelerometer within 1.7 deg, the other within 21 deg)
+    var s = [t - t0, a.x, a.y, a.z, r.alpha * D, r.beta * D, r.gamma * D];   // rotation about x, y, z
     if (lastT !== null && s[0] - lastT > 0.5) {               // sensors paused (app hidden): start over
       closeEvent(lastT); resetDetector();
       setStatus('idle', 'Warming up', 'The sensors paused, so the detector starts again.', 0);
@@ -512,7 +514,7 @@ details ol { margin: 10px 0 0; padding-left: 1.3em; display: flex; flex-directio
 
   // ---------------- recording export
   function csv() {
-    var lines = ['# Car Motion Check recording', '# version=1', '# fs=' + (fs || ''), '# started=' + new Date(Date.now() - (lastT || 0) * 1000).toISOString(),
+    var lines = ['# Car Motion Check recording', '# version=2', '# fs=' + (fs || ''), '# started=' + new Date(Date.now() - (lastT || 0) * 1000).toISOString(),
       '# userAgent=' + navigator.userAgent.replace(/[\r\n,]/g, ' '),
       '# columns: imu,t,ax,ay,az,wx,wy,wz | gps,t,speed_mps,course_deg,accuracy_m | mark,t,on | dec,t,human,reason,event (1 pick-up, 2 put-down, 3 tap, 4 turned in place) | move,t,phone_fwd,phone_right,up,car_fwd,car_left,car_up (m)',
       'kind,t,c1,c2,c3,c4,c5,c6'];

@@ -207,6 +207,7 @@
     this.hpa = new Filter([butter2('high', 0.5, fs)]);
     this.gsum = [0, 0, 0];
     this.gbase = null; this.gbz = 0;
+    this.gref = null;      // the phone's own "1 g" level for the gravity filter
 
     this.i = -1;
     this.g = p.initUp ? p.initUp.slice() : null;
@@ -231,7 +232,8 @@
     var cx = wy * g[2] - wz * g[1], cy = wz * g[0] - wx * g[2], cz = wx * g[1] - wy * g[0];
     g[0] -= cx * dt; g[1] -= cy * dt; g[2] -= cz * dt;
     var an = Math.sqrt(ax * ax + ay * ay + az * az), wn = Math.sqrt(wx * wx + wy * wy + wz * wz);
-    if (Math.abs(an - G) < p.gateAcc && wn < p.gateRate) {
+    this.gref = this.gref === null ? an : this.gref + (dt / p.gbaseTau) * (an - this.gref);
+    if (Math.abs(an - this.gref) < p.gateAcc && wn < p.gateRate) {
       var kk = dt / p.tauUp;
       g[0] += kk * (ax - g[0]); g[1] += kk * (ay - g[1]); g[2] += kk * (az - g[2]);
     }
